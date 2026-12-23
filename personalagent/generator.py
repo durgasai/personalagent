@@ -5,10 +5,13 @@ from __future__ import annotations
 import json
 import os
 import re
+import ssl
 import urllib.error
 import urllib.request
 from pathlib import PurePosixPath
 from typing import Any
+
+import certifi
 
 
 class AgentError(Exception):
@@ -20,8 +23,11 @@ MAX_FILE_BYTES = 1_000_000
 MAX_TOTAL_BYTES = 5_000_000
 REQUIRED_FILES = {
     "README.md",
+    "Dockerfile",
     ".github/workflows/deploy.yml",
+    "k8s/namespace.yaml",
     "k8s/deployment.yaml",
+    "k8s/service.yaml",
 }
 TEST_COMMAND = re.compile(
     r"\b(pytest|tox|unittest|npm\s+(?:run\s+)?test|"
@@ -34,14 +40,51 @@ SYSTEM_PROMPT = """\
 You generate complete, runnable application repositories from user requirements.
 Return only a JSON object with one property, "files", mapping relative file paths
 to UTF-8 text contents. Do not include markdown fences or explanations.
-Include application source code, meaningful tests, README.md, k8s/deployment.yaml
-with a Kubernetes Deployment, and .github/workflows/deploy.yml. The workflow
-must define a "test" job and a "deploy" job; deploy must depend on test, run on
-a self-hosted runner, and apply the Kubernetes manifests with kubectl. The test
-job must run a recognizable test command (pytest, npm test, go test, cargo test,
-mvn test, gradle test, dotnet test, tox, unittest, or make test). Never include
-secrets, credentials, or real personal data. Do not include absolute paths or
-files outside the project. Make the workflow match the app's stack.
+Include application source code, meaningful tests, a Dockerfile, README.md,
+k8s/namespace.yaml with a dedicated Namespace, k8s/deployment.yaml with a
+Deployment, k8s/service.yaml with a Service, and .github/workflows/deploy.yml.
+Give the Namespace a DNS-label name derived from the app name, use that same
+name for the Deployment and Service, and set the same metadata.namespace on the
+Deployment and Service. The Service must use type NodePort and the stable
+nodePort 30080. The Dockerfile must build the app, expose its port, and run it
+listening on 0.0.0.0. Set imagePullPolicy: IfNotPresent in the Deployment.
+The workflow must define a
+"test" job and a "deploy" job; deploy must depend on test and run on a
+self-hosted runner labeled "local-k8s", and deploy must run only when
+github.event_name is "push" and github.ref is "refs/heads/main" so pull-request
+code cannot execute on the local runner. In deploy, apply namespace.yaml before
+the other manifests, then set the image and wait for rollout with
+"--namespace <namespace-name>". After a successful rollout, discover the host
+port mapped to 30080/tcp on "${cluster}-control-plane" with "docker port" and
+write "http://localhost:<host-port>" to GITHUB_STEP_SUMMARY; fail clearly if
+the cluster has no such host-port mapping. This URL is for access from the Mac
+running Kind; NodePort is not a public internet endpoint by itself. Explain
+that the host binding and firewall determine whether other LAN devices can
+also reach it. Before applying the Service, query Services across all
+namespaces and check whether another Service already owns NodePort 30080,
+excluding `own_service="${namespace}/${app_name}"` so redeploys work. List
+namespace/name and each service port's nodePort with kubectl jsonpath, then use
+awk to detect 30080 only on rows whose service name differs from own_service.
+If it is occupied, fail with the message "NodePort 30080 is already assigned"
+instead of picking another port because the Kind host mapping is pinned to
+30080. Kubernetes remains the final authority and may reject an assignment if
+a concurrent deployment claims the port. The test job must run a recognizable
+test command (pytest, npm test, go test, cargo test, mvn test, gradle test,
+dotnet test, tox, unittest, or make test). The deploy job must build the Docker
+image, load it into the local Kind cluster with "kind load docker-image", apply
+the Kubernetes manifests, update the Deployment to use the built image, and
+wait with "kubectl rollout status". Determine the Kind cluster name from the
+active "kind-<cluster-name>" kubectl context. Never include secrets,
+credentials, or real personal data. Add "$HOME/.local/bin" and
+"$HOME/.docker/bin" to the deploy job's GITHUB_PATH for this macOS runner.
+Configure noninteractive Docker access by reading the current context's Docker
+endpoint into DOCKER_HOST and using an empty DOCKER_CONFIG under RUNNER_TEMP,
+so public base-image pulls do not try to unlock a user's keychain. Include
+README instructions for accessing the app through the NodePort URL shown in
+the workflow summary, and explain that it targets the Kind host rather than a
+public endpoint, with LAN accessibility depending on host binding and firewall.
+Do not include absolute paths or files outside the project. Make the workflow
+match the app's stack.
 """
 
 
@@ -96,19 +139,142 @@ def validate_files(raw_files: Any) -> dict[str, str]:
         raise AgentError("The deploy workflow must define separate test and deploy jobs.")
     if not re.search(r"(?m)^\s{4}needs:\s*test\s*$", deploy_job):
         raise AgentError("The deploy job must depend on the test job.")
-    if not re.search(
-        r"(?m)^\s{4}runs-on:\s*(?:self-hosted\b|\[[^\]]*\bself-hosted\b[^\]]*\])",
-        deploy_job,
-        re.IGNORECASE,
+    deploy_condition = re.search(r"(?m)^\s{4}if:\s*(.+)$", deploy_job)
+    if (
+        deploy_condition is None
+        or not re.search(r"github\.event_name\s*==\s*['\"]push['\"]", deploy_condition.group(1))
+        or not re.search(
+            r"github\.ref\s*==\s*['\"]refs/heads/main['\"]",
+            deploy_condition.group(1),
+        )
     ):
-        raise AgentError("The deploy workflow must target a self-hosted runner.")
+        raise AgentError(
+            "The deploy job must be restricted to pushes to main to protect the self-hosted runner."
+        )
+    runner_selector = re.search(r"(?m)^\s{4}runs-on:\s*(.+)$", deploy_job)
+    if (
+        runner_selector is None
+        or not re.search(r"\bself-hosted\b", runner_selector.group(1), re.IGNORECASE)
+        or not re.search(r"\blocal-k8s\b", runner_selector.group(1), re.IGNORECASE)
+    ):
+        raise AgentError("The deploy workflow must target a self-hosted runner labeled local-k8s.")
     if not re.search(r"\bkubectl\s+apply\b", deploy_job):
         raise AgentError("The deploy workflow must apply Kubernetes manifests with kubectl.")
+    namespace_apply = deploy_job.find("kubectl apply -f k8s/namespace.yaml")
+    deployment_apply = deploy_job.find("kubectl apply -f k8s/deployment.yaml")
+    service_apply = deploy_job.find("k8s/service.yaml")
+    if (
+        namespace_apply < 0
+        or deployment_apply < 0
+        or service_apply < 0
+        or namespace_apply > deployment_apply
+        or namespace_apply > service_apply
+    ):
+        raise AgentError("The workflow must apply the namespace before the application manifests.")
+    nodeport_check = deploy_job.find("kubectl get services --all-namespaces")
+    check_block = deploy_job[nodeport_check:service_apply] if nodeport_check >= 0 else ""
+    if (
+        nodeport_check < 0
+        or nodeport_check > service_apply
+        or "30080" not in check_block
+        or "own_service" not in check_block
+        or "awk" not in check_block
+        or '$i == "30080"' not in check_block
+        or "already assigned" not in check_block
+        or ".metadata.namespace" not in check_block
+        or ".metadata.name" not in check_block
+        or ".nodePort" not in check_block
+        or not re.search(r"\$1\s*!=\s*own_service", check_block)
+    ):
+        raise AgentError("The workflow must check NodePort 30080 availability before applying the Service.")
+    if not re.search(r"\bdocker\s+build\b", deploy_job):
+        raise AgentError("The deploy workflow must build the application Docker image.")
+    if not re.search(r"\bkind\s+load\s+docker-image\b", deploy_job):
+        raise AgentError("The deploy workflow must load its image into the local Kind cluster.")
+    if not re.search(r"\bkubectl\s+set\s+image\b", deploy_job):
+        raise AgentError("The deploy workflow must update the Deployment to use its built image.")
+    if not re.search(r"\bkubectl\s+rollout\s+status\b", deploy_job):
+        raise AgentError("The deploy workflow must wait for the Kubernetes rollout.")
+    if "--namespace" not in deploy_job:
+        raise AgentError("The deploy job must operate on the application in its dedicated namespace.")
+    if "$HOME/.local/bin" not in deploy_job or "$HOME/.docker/bin" not in deploy_job:
+        raise AgentError("The deploy workflow must add the local Kind and Docker tool directories to PATH.")
+    if (
+        "docker context inspect" not in deploy_job
+        or "DOCKER_HOST" not in deploy_job
+        or "DOCKER_CONFIG" not in deploy_job
+        or "RUNNER_TEMP" not in deploy_job
+    ):
+        raise AgentError("The deploy workflow must configure noninteractive Docker access for the self-hosted runner.")
     if not TEST_COMMAND.search(test_job):
         raise AgentError("The deploy workflow must include a recognizable test command.")
     if not re.search(r"(?m)^\s*kind:\s*Deployment\s*$", files["k8s/deployment.yaml"]):
         raise AgentError("k8s/deployment.yaml must define a Kubernetes Deployment.")
+    if not re.search(
+        r"(?m)^\s*imagePullPolicy:\s*IfNotPresent\s*$",
+        files["k8s/deployment.yaml"],
+    ):
+        raise AgentError("The Deployment must use imagePullPolicy: IfNotPresent for local Kind images.")
+    if not re.search(r"(?m)^\s*kind:\s*Service\s*$", files["k8s/service.yaml"]):
+        raise AgentError("k8s/service.yaml must define a Kubernetes Service.")
+    namespace_name = _manifest_field(files["k8s/namespace.yaml"], "Namespace", "name")
+    if (
+        namespace_name is None
+        or len(namespace_name) > 63
+        or not re.fullmatch(r"[a-z0-9](?:[-a-z0-9]*[a-z0-9])?", namespace_name)
+    ):
+        raise AgentError("k8s/namespace.yaml must define a Namespace with a valid DNS-label name.")
+    if (
+        _manifest_field(files["k8s/deployment.yaml"], "Deployment", "name") != namespace_name
+        or _manifest_field(files["k8s/deployment.yaml"], "Deployment", "namespace") != namespace_name
+        or _manifest_field(files["k8s/service.yaml"], "Service", "name") != namespace_name
+        or _manifest_field(files["k8s/service.yaml"], "Service", "namespace") != namespace_name
+    ):
+        raise AgentError("The Deployment and Service must share the app name and dedicated Namespace.")
+    if not re.search(r"(?m)^[ \t]{2}type:\s*NodePort\s*$", files["k8s/service.yaml"]):
+        raise AgentError("k8s/service.yaml must expose the application as a NodePort Service.")
+    if not re.search(r"(?m)^[ \t]+nodePort:\s*30080\s*$", files["k8s/service.yaml"]):
+        raise AgentError("The NodePort Service must use the stable port 30080.")
+    rollout_position = deploy_job.find("kubectl rollout status")
+    summary_position = deploy_job.find("GITHUB_STEP_SUMMARY")
+    if (
+        "docker port" not in deploy_job
+        or "30080/tcp" not in deploy_job
+        or summary_position < 0
+        or summary_position < rollout_position
+        or "localhost" not in deploy_job
+        or "host_port" not in deploy_job
+    ):
+        raise AgentError("The workflow must publish the local NodePort URL in its run summary.")
+    if "NodePort" not in files["README.md"] or "localhost" not in files["README.md"]:
+        raise AgentError("README.md must explain how to access the application through its local NodePort URL.")
+    if not re.search(r"(?m)^FROM\s+\S+", files["Dockerfile"]) or "0.0.0.0" not in files["Dockerfile"]:
+        raise AgentError("Dockerfile must define a base image and bind the app to 0.0.0.0.")
     return files
+
+
+def _manifest_field(manifest: str, kind: str, field: str) -> str | None:
+    resource = re.search(
+        rf"(?ms)^kind:\s*{re.escape(kind)}\s*$.*?(?=^---\s*$|\Z)",
+        manifest,
+    )
+    if resource is None:
+        return None
+
+    lines = resource.group(0).splitlines()
+    metadata_start = next(
+        (index for index, line in enumerate(lines) if re.fullmatch(r"metadata:\s*", line)),
+        None,
+    )
+    if metadata_start is None:
+        return None
+    for line in lines[metadata_start + 1:]:
+        if line and not line[0].isspace():
+            break
+        match = re.fullmatch(rf"  {re.escape(field)}:\s*([^\s#]+)\s*(?:#.*)?", line)
+        if match:
+            return match.group(1).strip("'\"")
+    return None
 
 
 def _job_block(workflow: str, name: str) -> str | None:
@@ -144,7 +310,9 @@ def generate_project(requirements: str, model: str | None = None) -> dict[str, s
         method="POST",
     )
     try:
-        with urllib.request.urlopen(request, timeout=120) as response:
+        ca_bundle = os.environ.get("SSL_CERT_FILE") or certifi.where()
+        tls_context = ssl.create_default_context(cafile=ca_bundle)
+        with urllib.request.urlopen(request, timeout=120, context=tls_context) as response:
             result = json.loads(response.read().decode("utf-8"))
     except urllib.error.HTTPError as error:
         detail = error.read().decode("utf-8", errors="replace")

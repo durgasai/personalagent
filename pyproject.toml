@@ -8,7 +8,7 @@ version = "0.1.0"
 description = "Generate, validate, and publish applications with an AI agent."
 readme = "README.md"
 requires-python = ">=3.10"
-dependencies = []
+dependencies = ["certifi>=2024.2.2"]
 
 [project.scripts]
 personalagent = "personalagent.cli:main"

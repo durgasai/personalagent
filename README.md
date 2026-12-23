@@ -2,22 +2,27 @@
 
 A Python CLI that turns natural-language application requirements into a
 project containing application code, tests, a Kubernetes Deployment manifest,
-and a GitHub Actions workflow. The generated workflow runs tests and deploys
-through a self-hosted runner with access to your local Kubernetes cluster.
+dedicated Kubernetes namespace, a NodePort Service, and a GitHub Actions
+workflow. The generated workflow runs tests and deploys through a self-hosted
+runner with access to your local Kubernetes cluster.
 
 ## Requirements
 
 - Python 3.10+
 - An OpenAI API key
-- Git and the GitHub CLI (`gh`) for publishing
-- A self-hosted GitHub Actions runner with `kubectl` configured for the target
-  local cluster
+- Git and the GitHub CLI (`gh`) for publishing and runner setup
+- Docker and Kind for building/loading images into the local cluster
+- `kubectl` configured for the target local cluster when setting up a runner
 
 ## Install
 
 ```sh
 python -m pip install .
 ```
+
+The OpenAI connection uses `certifi`'s CA bundle and verifies TLS certificates.
+If you use a custom trusted CA, set `SSL_CERT_FILE` to that CA bundle before
+running the agent.
 
 Set the API key without putting it in the repository:
 
@@ -55,11 +60,67 @@ non-interactive use, `--confirm-publish` explicitly confirms that action.
 ## Local Kubernetes deployment
 
 The generated `.github/workflows/deploy.yml` runs tests before deploying on a
-self-hosted runner. Register a runner for the generated repository and ensure
-it has `kubectl` installed and its kubeconfig points to your local cluster.
-The deployment workflow can only reach that cluster if the runner has network
-access to it. Review and adapt the generated Kubernetes manifest and workflow
-to your cluster's image registry, namespace, and application-specific needs.
+self-hosted runner. It builds the app's Docker image on that runner, loads the
+image into the active Kind cluster, applies the dedicated Namespace, Deployment,
+and NodePort Service, and waits for the rollout. The deploy job is restricted
+to pushes to `main`, so
+pull-request code cannot run on the self-hosted runner. The workflow uses a
+temporary Docker config for noninteractive public image pulls, avoiding a
+locked macOS Keychain.
+
+To generate, publish, and install the runner in one command:
+
+```sh
+personalagent "Build a small task tracker" \
+  --output task-tracker \
+  --publish \
+  --repo YOUR_GITHUB_NAME/task-tracker \
+  --setup-runner
+```
+
+The command asks before creating the public repository and separately warns
+that its workflows will run as your Mac user. For non-interactive use, add
+`--confirm-publish --confirm-security-risk` only when you explicitly approve
+both actions.
+
+### Automatically set up a runner on macOS
+
+Install and authenticate the GitHub CLI, configure `kubectl` for the target
+cluster, and then run:
+
+```sh
+gh auth login
+personalagent setup-runner --repo YOUR_GITHUB_NAME/REPOSITORY
+```
+
+The command downloads the official macOS runner release, verifies its
+SHA-256 digest, registers it with the repository, and installs/starts its
+macOS service. It checks GitHub authentication and cluster connectivity before
+registration. The GitHub account must be allowed to manage runners for that
+repository.
+
+Runner setup requires interactive confirmation. You can pass
+`--confirm-security-risk` for non-interactive use only when you explicitly
+accept that workflow code from the repository will run as your Mac user and may
+access files, credentials, and the Kubernetes cluster available to that user.
+Keep the machine online for deployments. New generated workflows select the
+runner with the `local-k8s` label and require the active `kubectl` context to
+be named `kind-<cluster-name>`.
+
+After deployment, the GitHub Actions run summary shows the local URL. The
+generated Service uses NodePort `30080`; the current `news-agent` Kind
+cluster maps that to host port `8080`. The workflow checks whether NodePort
+`30080` is already assigned before applying the Service; Kubernetes still
+rejects concurrent conflicts. A browser on this Mac can use:
+
+```sh
+open http://localhost:8080
+```
+
+This URL is for the Mac running Kind; NodePort alone does not create a public
+internet endpoint. The current Docker mapping binds to `0.0.0.0:8080`, so
+other devices on the LAN may also reach it depending on the host firewall.
+The workflow discovers the host port mapping and prints the URL after rollout.
 
 ## Test this agent
 
