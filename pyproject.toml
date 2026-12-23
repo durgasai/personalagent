@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "personalagent"
+version = "0.1.0"
+description = "Generate, validate, and publish applications with an AI agent."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+personalagent = "personalagent.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["personalagent*"]
