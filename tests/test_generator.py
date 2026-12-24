@@ -322,6 +322,27 @@ class ValidateFilesTests(unittest.TestCase):
         self.assertNotIn("python-version: '3.9'", workflow)
 
     @patch("personalagent.generator.urllib.request.urlopen")
+    def test_generation_loads_image_into_the_active_kind_cluster(self, mock_urlopen):
+        files = valid_files()
+        workflow_path = ".github/workflows/deploy.yml"
+        files[workflow_path] = files[workflow_path].replace(
+            "kind load docker-image sample:${GITHUB_SHA} --name cluster",
+            "kind load docker-image sample:${GITHUB_SHA}",
+        )
+        response_data = {"choices": [{"message": {"content": json.dumps({"files": files})}}]}
+        mock_response = mock_urlopen.return_value.__enter__.return_value
+        mock_response.read.return_value = json.dumps(response_data).encode("utf-8")
+
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "test-key"}, clear=False):
+            generated = generate_project("A Python app")
+
+        workflow = generated[workflow_path]
+        self.assertIn(
+            'kind load docker-image sample:${GITHUB_SHA} --name "$cluster"',
+            workflow,
+        )
+
+    @patch("personalagent.generator.urllib.request.urlopen")
     def test_generation_upgrades_incompatible_flask_and_werkzeug_requirements(self, mock_urlopen):
         files = valid_files()
         files["requirements.txt"] = (

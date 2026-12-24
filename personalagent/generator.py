@@ -84,10 +84,11 @@ instead of picking another port because the Kind host mapping is pinned to
 a concurrent deployment claims the port. The test job must run a recognizable
 test command (pytest, npm test, go test, cargo test, mvn test, gradle test,
 dotnet test, tox, unittest, or make test). The deploy job must build the Docker
-image, load it into the local Kind cluster with "kind load docker-image", apply
-the Kubernetes manifests, update the Deployment to use the built image, and
-wait with "kubectl rollout status". Determine the Kind cluster name from the
-active "kind-<cluster-name>" kubectl context. Never include secrets,
+image, load it into the local Kind cluster with "kind load docker-image
+<image> --name \"$cluster\"", apply the Kubernetes manifests, update the
+Deployment to use the built image, and wait with "kubectl rollout status".
+Determine the Kind cluster name from the active "kind-<cluster-name>"
+kubectl context. Never include secrets,
 credentials, or real personal data. Add "$HOME/.local/bin" and
 "$HOME/.docker/bin" to the deploy job's GITHUB_PATH for this macOS runner.
 Configure noninteractive Docker access by reading the current context's Docker
@@ -1204,6 +1205,38 @@ def _remove_duplicate_host_port_step(workflow: str) -> str:
     return "".join(lines)
 
 
+def _enforce_kind_load_cluster(workflow: str) -> str:
+    deploy_job = _job_block(workflow, "deploy")
+    bounds = _job_bounds(workflow.splitlines(keepends=True), "deploy")
+    if deploy_job is None or bounds is None:
+        return workflow
+
+    lines = workflow.splitlines(keepends=True)
+    deploy_index, job_end = bounds
+    for index in range(deploy_index + 1, job_end):
+        if not re.search(r"\bkind\s+load\s+docker-image\b", lines[index]):
+            continue
+        step_end = next(
+            (
+                step_index
+                for step_index in range(index + 1, job_end)
+                if lines[step_index].startswith("      - ")
+            ),
+            job_end,
+        )
+        if re.search(r"--name(?:[ \t]*=|[ \t]+)", "".join(lines[index:step_end])):
+            continue
+        line = lines[index]
+        newline = "\n" if line.endswith("\n") else ""
+        command = line.rstrip("\r\n")
+        if command.rstrip().endswith("\\"):
+            command = command.rstrip()[:-1].rstrip() + ' --name "$cluster" \\'
+        else:
+            command += ' --name "$cluster"'
+        lines[index] = command + newline
+    return "".join(lines)
+
+
 def _docker_build_image(deploy_job: str) -> str | None:
     build_start = deploy_job.find("docker build")
     if build_start < 0:
@@ -1618,6 +1651,7 @@ def generate_project(requirements: str, model: str | None = None) -> dict[str, s
                     deployment_namespace,
                 )
         workflow = _enforce_noninteractive_docker_access(workflow)
+        workflow = _enforce_kind_load_cluster(workflow)
         workflow = _enforce_nodeport_summary(workflow)
         workflow = _remove_duplicate_host_port_step(workflow)
         raw_files = {
