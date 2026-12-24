@@ -1,4 +1,5 @@
 import io
+import os
 import tarfile
 import tempfile
 import unittest
@@ -10,6 +11,7 @@ from personalagent.runner import (
     _extract_runner,
     _find_asset,
     _runner_asset_suffix,
+    _run,
     setup_runner,
 )
 
@@ -18,6 +20,18 @@ class RunnerTests(unittest.TestCase):
     def test_selects_macos_x64_asset(self):
         with patch("personalagent.runner.platform.machine", return_value="x86_64"):
             self.assertEqual(_runner_asset_suffix(), "actions-runner-osx-x64-")
+
+    def test_runner_commands_include_common_macos_tool_paths(self):
+        with patch("personalagent.runner.subprocess.run") as run:
+            run.return_value.returncode = 0
+            run.return_value.stdout = "Docker version\n"
+
+            self.assertEqual(_run(["docker", "--version"]), "Docker version\n")
+
+        child_path = run.call_args.kwargs["env"]["PATH"].split(os.pathsep)
+        self.assertIn(str(Path.home() / ".docker" / "bin"), child_path)
+        self.assertIn("/Applications/Docker.app/Contents/Resources/bin", child_path)
+        self.assertIn("/opt/homebrew/bin", child_path)
 
     def test_rejects_runner_asset_without_checksum(self):
         release = {

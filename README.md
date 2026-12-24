@@ -11,8 +11,12 @@ runner with access to your local Kubernetes cluster.
 - Python 3.10+
 - An OpenAI API key
 - Git and the GitHub CLI (`gh`) for publishing and runner setup
-- Docker and Kind for building/loading images into the local cluster
+- Docker Desktop installed and running, and Kind for the local cluster
 - `kubectl` configured for the target local cluster when setting up a runner
+
+Runner setup searches the common macOS Docker CLI locations, including
+`~/.docker/bin`, Docker Desktop's bundled binaries, and Homebrew's standard
+binary directories. Confirm Docker is running with `docker info` before setup.
 
 ## Install
 

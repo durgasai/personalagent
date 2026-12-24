@@ -309,10 +309,23 @@ def _run(
     auth_check: bool = False,
     sensitive: bool = False,
 ) -> str:
+    environment = os.environ.copy()
+    existing_paths = environment.get("PATH", "").split(os.pathsep)
+    tool_paths = [
+        str(Path.home() / ".local" / "bin"),
+        str(Path.home() / ".docker" / "bin"),
+        "/Applications/Docker.app/Contents/Resources/bin",
+        "/opt/homebrew/bin",
+        "/usr/local/bin",
+    ]
+    environment["PATH"] = os.pathsep.join(
+        dict.fromkeys(path for path in [*tool_paths, *existing_paths] if path)
+    )
     try:
         result = subprocess.run(
             arguments,
             cwd=cwd,
+            env=environment,
             check=False,
             text=True,
             capture_output=True,
