@@ -49,8 +49,11 @@ k8s/namespace.yaml with a dedicated Namespace, k8s/deployment.yaml with a
 Deployment, k8s/service.yaml with a Service, and .github/workflows/deploy.yml.
 For task or todo trackers, implement stable task IDs, GET/POST/PUT/DELETE
 endpoints, a browser UI at "/", validation and tests for the API, and README
-curl examples for the supported operations. For Python projects, use Python
-3.11 and actions/setup-python@v5 in GitHub Actions.
+curl examples for the supported operations. Make the browser UI interactive:
+add tasks, edit them, mark them complete, and delete them through the API.
+For Python projects, use Python 3.11 and actions/setup-python@v5 in GitHub
+Actions. When using Flask, pin Flask 3.1.2 for compatibility with current
+Werkzeug releases.
 Give the Namespace a DNS-label name derived from the app name, use that same
 name for the Deployment and Service, and set the same metadata.namespace on the
 Deployment and Service. The Service must use type NodePort and the stable
@@ -611,6 +614,37 @@ def _enforce_python_runtime(workflow: str, files: dict[str, str]) -> str:
     )
 
 
+def _enforce_python_dependencies(files: dict[str, str]) -> dict[str, str]:
+    """Avoid known Flask/Werkzeug version combinations that fail at import time."""
+    requirements = files.get("requirements.txt")
+    if not isinstance(requirements, str) or not any(
+        path.endswith(".py") for path in files
+    ):
+        return files
+
+    normalized_lines: list[str] = []
+    flask_found = False
+    werkzeug_found = False
+    for line in requirements.splitlines():
+        requirement = line.split("#", 1)[0].strip()
+        if re.match(r"(?i)^flask(?:\[[^\]]+\])?(?:\s|[<>=!~]|$)", requirement):
+            if not flask_found:
+                normalized_lines.append("Flask==3.1.2")
+            flask_found = True
+        elif re.match(r"(?i)^werkzeug(?:\s|[<>=!~]|$)", requirement):
+            if not werkzeug_found:
+                normalized_lines.append("Werkzeug>=3.1,<4")
+            werkzeug_found = True
+        else:
+            normalized_lines.append(line)
+    if not flask_found:
+        return files
+    normalized = "\n".join(normalized_lines)
+    if requirements.endswith("\n"):
+        normalized += "\n"
+    return {**files, "requirements.txt": normalized}
+
+
 def _enforce_deploy_needs_test(workflow: str) -> str:
     if _job_block(workflow, "test") is None or _job_block(workflow, "deploy") is None:
         return workflow
@@ -1137,6 +1171,39 @@ def _enforce_nodeport_summary(workflow: str) -> str:
     return "".join(lines)
 
 
+def _remove_duplicate_host_port_step(workflow: str) -> str:
+    """Remove obsolete extra URL steps when the verified summary step exists."""
+    deploy_job = _job_block(workflow, "deploy")
+    if deploy_job is None or not _has_nodeport_summary(deploy_job):
+        return workflow
+
+    lines = workflow.splitlines(keepends=True)
+    bounds = _job_bounds(lines, "deploy")
+    if bounds is None:
+        return workflow
+    deploy_index, job_end = bounds
+    step_starts = [
+        index
+        for index in range(deploy_index + 1, job_end)
+        if re.match(r"^ {6}- name: Get host port[ \t]*(?:#.*)?(?:\r?\n)?$", lines[index])
+    ]
+    for start in reversed(step_starts):
+        end = next(
+            (
+                index
+                for index in range(start + 1, job_end)
+                if lines[index].startswith("      - ")
+                or (
+                    lines[index].strip()
+                    and len(lines[index]) - len(lines[index].lstrip(" ")) <= 4
+                )
+            ),
+            job_end,
+        )
+        del lines[start:end]
+    return "".join(lines)
+
+
 def _docker_build_image(deploy_job: str) -> str | None:
     build_start = deploy_job.find("docker build")
     if build_start < 0:
@@ -1509,6 +1576,7 @@ def generate_project(requirements: str, model: str | None = None) -> dict[str, s
             for path, content in raw_files.items()
             if isinstance(path, str) and isinstance(content, str)
         }
+        project_files = _enforce_python_dependencies(project_files)
         workflow = _enforce_test_job_exists(workflow, project_files)
         workflow = _enforce_test_job_command(workflow, project_files)
         workflow = _enforce_python_runtime(workflow, project_files)
@@ -1551,8 +1619,10 @@ def generate_project(requirements: str, model: str | None = None) -> dict[str, s
                 )
         workflow = _enforce_noninteractive_docker_access(workflow)
         workflow = _enforce_nodeport_summary(workflow)
+        workflow = _remove_duplicate_host_port_step(workflow)
         raw_files = {
             **raw_files,
+            **project_files,
             workflow_path: workflow,
         }
         readme = raw_files.get("README.md")

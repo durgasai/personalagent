@@ -322,6 +322,47 @@ class ValidateFilesTests(unittest.TestCase):
         self.assertNotIn("python-version: '3.9'", workflow)
 
     @patch("personalagent.generator.urllib.request.urlopen")
+    def test_generation_upgrades_incompatible_flask_and_werkzeug_requirements(self, mock_urlopen):
+        files = valid_files()
+        files["requirements.txt"] = (
+            "Flask==2.2.2\n"
+            "Werkzeug==2.2.2\n"
+            "pytest==8.4.2\n"
+        )
+        response_data = {"choices": [{"message": {"content": json.dumps({"files": files})}}]}
+        mock_response = mock_urlopen.return_value.__enter__.return_value
+        mock_response.read.return_value = json.dumps(response_data).encode("utf-8")
+
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "test-key"}, clear=False):
+            generated = generate_project("A Python task tracker")
+
+        self.assertEqual(
+            generated["requirements.txt"],
+            "Flask==3.1.2\nWerkzeug>=3.1,<4\npytest==8.4.2\n",
+        )
+
+    @patch("personalagent.generator.urllib.request.urlopen")
+    def test_generation_removes_an_obsolete_extra_host_port_step(self, mock_urlopen):
+        files = valid_files()
+        workflow_path = ".github/workflows/deploy.yml"
+        files[workflow_path] += (
+            "      - name: Get host port\n"
+            "        run: |\n"
+            "          HOST_PORT=$(docker port task-tracker 5000 | cut -d ':' -f 2)\n"
+            "          echo \"http://localhost:\")HOST_PORT\" > \"$GITHUB_STEP_SUMMARY\"\n"
+        )
+        response_data = {"choices": [{"message": {"content": json.dumps({"files": files})}}]}
+        mock_response = mock_urlopen.return_value.__enter__.return_value
+        mock_response.read.return_value = json.dumps(response_data).encode("utf-8")
+
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "test-key"}, clear=False):
+            generated = generate_project("A Python app")
+
+        workflow = generated[workflow_path]
+        self.assertIn("GITHUB_STEP_SUMMARY", workflow)
+        self.assertNotIn("name: Get host port", workflow)
+
+    @patch("personalagent.generator.urllib.request.urlopen")
     def test_generation_adds_a_test_command_from_python_tests(self, mock_urlopen):
         files = valid_files()
         workflow_path = ".github/workflows/deploy.yml"
