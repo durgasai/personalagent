@@ -630,6 +630,28 @@ def _has_nodeport_summary(deploy_job: str) -> bool:
     )
 
 
+def _enforce_readme_nodeport_access(readme: str) -> str:
+    if "NodePort" in readme and "localhost" in readme:
+        return readme
+
+    access_instructions = """\
+## Accessing the application
+
+After deployment, open the local URL printed in the GitHub Actions run summary
+(for example, `http://localhost:<host-port>`). The application is exposed by a
+Kubernetes NodePort Service on port 30080; the workflow reports the host port
+mapped by Kind. This URL targets the Mac running Kind, not a public internet
+endpoint. Other devices on the LAN can reach it only if the host binding and
+firewall allow access.
+"""
+    separator = ""
+    if readme and not readme.endswith("\n\n"):
+        separator = "\n"
+    if readme and not readme.endswith("\n"):
+        separator = "\n\n"
+    return readme + separator + access_instructions
+
+
 def _command_uses_namespace(deploy_job: str, command: str, namespace: str) -> bool:
     namespace_flag = re.compile(
         r"(?:--namespace|-n)(?:[ \t]+|=)(?:\"([^\"]+)\"|'([^']+)'|([^\s\\]+))"
@@ -1308,4 +1330,10 @@ def generate_project(requirements: str, model: str | None = None) -> dict[str, s
             **raw_files,
             workflow_path: workflow,
         }
+        readme = raw_files.get("README.md")
+        if isinstance(readme, str):
+            raw_files = {
+                **raw_files,
+                "README.md": _enforce_readme_nodeport_access(readme),
+            }
     return validate_files(raw_files)

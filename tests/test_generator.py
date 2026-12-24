@@ -409,6 +409,24 @@ class ValidateFilesTests(unittest.TestCase):
         self.assertIn("http://localhost:%s", workflow)
 
     @patch("personalagent.generator.urllib.request.urlopen")
+    def test_generation_adds_nodeport_access_instructions_to_readme(self, mock_urlopen):
+        files = valid_files()
+        files["README.md"] = "# Task tracker\n\nManage tasks here.\n"
+
+        response_data = {"choices": [{"message": {"content": json.dumps({"files": files})}}]}
+        mock_response = mock_urlopen.return_value.__enter__.return_value
+        mock_response.read.return_value = json.dumps(response_data).encode("utf-8")
+
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "test-key"}, clear=False):
+            generated = generate_project("A test app")
+
+        readme = generated["README.md"]
+        self.assertIn("Manage tasks here.", readme)
+        self.assertIn("NodePort", readme)
+        self.assertIn("localhost:<host-port>", readme)
+        self.assertIn("GitHub Actions run summary", readme)
+
+    @patch("personalagent.generator.urllib.request.urlopen")
     def test_generation_moves_namespace_apply_before_application_manifests(self, mock_urlopen):
         files = valid_files()
         workflow_path = ".github/workflows/deploy.yml"
