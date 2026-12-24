@@ -992,6 +992,63 @@ def _deployment_container_name(manifest: str) -> str | None:
     return match.group(1) if match else None
 
 
+def _enforce_deployment_rollout(
+    workflow: str,
+    deployment_name: str,
+    namespace: str,
+) -> str:
+    deploy_job = _job_block(workflow, "deploy")
+    if (
+        deploy_job is None
+        or re.search(r"\bkubectl\s+rollout\s+status\b", deploy_job)
+        or not re.search(r"\bkubectl\s+set\s+image\b", deploy_job)
+        or not _valid_dns_label(deployment_name)
+        or not _valid_dns_label(namespace)
+    ):
+        return workflow
+
+    lines = workflow.splitlines(keepends=True)
+    bounds = _job_bounds(lines, "deploy")
+    if bounds is None:
+        return workflow
+    deploy_index, job_end = bounds
+    image_line = next(
+        (
+            index
+            for index in range(deploy_index + 1, job_end)
+            if "kubectl set image" in lines[index]
+        ),
+        None,
+    )
+    if image_line is None:
+        return workflow
+    image_step = next(
+        (
+            index
+            for index in range(image_line, deploy_index, -1)
+            if lines[index].startswith("      - ")
+        ),
+        None,
+    )
+    if image_step is None:
+        return workflow
+    rollout_step_index = next(
+        (
+            index
+            for index in range(image_step + 1, job_end)
+            if lines[index].startswith("      - ")
+        ),
+        job_end,
+    )
+    lines.insert(
+        rollout_step_index,
+        "      - name: Wait for deployment rollout\n"
+        f"        run: kubectl rollout status deployment/{deployment_name} "
+        f"--namespace {namespace}\n",
+    )
+    return "".join(lines)
+
+
 def _enforce_deploy_image_update(
     workflow: str,
     deployment_manifest: str,
@@ -1031,18 +1088,47 @@ def _enforce_deploy_image_update(
         ),
         None,
     )
-    if rollout_line is None:
-        return workflow
-    step_start = next(
-        (
-            index
-            for index in range(rollout_line, deploy_index, -1)
-            if lines[index].startswith("      - ")
-        ),
-        None,
-    )
-    if step_start is None:
-        return workflow
+    if rollout_line is not None:
+        step_start = next(
+            (
+                index
+                for index in range(rollout_line, deploy_index, -1)
+                if lines[index].startswith("      - ")
+            ),
+            None,
+        )
+        if step_start is None:
+            return workflow
+    else:
+        apply_line = next(
+            (
+                index
+                for index in range(deploy_index + 1, job_end)
+                if "kubectl apply" in lines[index]
+                and "k8s/deployment.yaml" in lines[index]
+            ),
+            None,
+        )
+        if apply_line is None:
+            return workflow
+        apply_step = next(
+            (
+                index
+                for index in range(apply_line, deploy_index, -1)
+                if lines[index].startswith("      - ")
+            ),
+            None,
+        )
+        if apply_step is None:
+            return workflow
+        step_start = next(
+            (
+                index
+                for index in range(apply_step + 1, job_end)
+                if lines[index].startswith("      - ")
+            ),
+            job_end,
+        )
 
     context_setup = (
         '          context="$(kubectl config current-context)"\n'
@@ -1204,6 +1290,11 @@ def generate_project(requirements: str, model: str | None = None) -> dict[str, s
                 workflow = _enforce_deploy_image_update(
                     workflow,
                     raw_files[deployment_path],
+                    deployment_name,
+                    deployment_namespace,
+                )
+                workflow = _enforce_deployment_rollout(
+                    workflow,
                     deployment_name,
                     deployment_namespace,
                 )

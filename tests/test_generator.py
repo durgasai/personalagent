@@ -466,6 +466,37 @@ class ValidateFilesTests(unittest.TestCase):
         )
 
     @patch("personalagent.generator.urllib.request.urlopen")
+    def test_generation_adds_image_update_when_rollout_step_is_missing(self, mock_urlopen):
+        files = valid_files()
+        workflow_path = ".github/workflows/deploy.yml"
+        workflow = files[workflow_path].replace(
+            "      - run: kubectl set image deployment/sample app=sample:${GITHUB_SHA} --namespace sample\n",
+            "",
+        ).replace(
+            "      - run: kubectl rollout status deployment/sample --namespace sample\n",
+            "",
+        )
+        files[workflow_path] = workflow
+
+        response_data = {"choices": [{"message": {"content": json.dumps({"files": files})}}]}
+        mock_response = mock_urlopen.return_value.__enter__.return_value
+        mock_response.read.return_value = json.dumps(response_data).encode("utf-8")
+
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "test-key"}, clear=False):
+            generated = generate_project("A test app")
+
+        workflow = generated[workflow_path]
+        apply_index = workflow.index("kubectl apply -f k8s/deployment.yaml")
+        image_index = workflow.index(
+            'kubectl set image deployment/sample app="$image" --namespace sample'
+        )
+        rollout_index = workflow.index(
+            "kubectl rollout status deployment/sample --namespace sample"
+        )
+        self.assertLess(apply_index, image_index)
+        self.assertLess(image_index, rollout_index)
+
+    @patch("personalagent.generator.urllib.request.urlopen")
     def test_generation_builds_an_image_for_buildx_workflows(self, mock_urlopen):
         files = valid_files()
         workflow_path = ".github/workflows/deploy.yml"
