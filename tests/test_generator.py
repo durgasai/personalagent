@@ -537,6 +537,33 @@ class ValidateFilesTests(unittest.TestCase):
         self.assertIn("docker buildx build -t sample:${GITHUB_SHA} .", workflow)
 
     @patch("personalagent.generator.urllib.request.urlopen")
+    def test_generation_adds_local_kind_and_docker_paths(self, mock_urlopen):
+        files = valid_files()
+        workflow_path = ".github/workflows/deploy.yml"
+        workflow = files[workflow_path].replace(
+            '      - run: echo "$HOME/.local/bin" >> "$GITHUB_PATH"\n',
+            "",
+        ).replace(
+            '      - run: echo "$HOME/.docker/bin" >> "$GITHUB_PATH"\n',
+            "",
+        )
+        files[workflow_path] = workflow
+
+        response_data = {"choices": [{"message": {"content": json.dumps({"files": files})}}]}
+        mock_response = mock_urlopen.return_value.__enter__.return_value
+        mock_response.read.return_value = json.dumps(response_data).encode("utf-8")
+
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "test-key"}, clear=False):
+            generated = generate_project("A test app")
+
+        workflow = generated[workflow_path]
+        path_step = workflow.index("Add local tools to PATH")
+        build_step = workflow.index("docker build -t sample:${GITHUB_SHA}")
+        self.assertIn('echo "$HOME/.local/bin" >> "$GITHUB_PATH"', workflow)
+        self.assertIn('echo "$HOME/.docker/bin" >> "$GITHUB_PATH"', workflow)
+        self.assertLess(path_step, build_step)
+
+    @patch("personalagent.generator.urllib.request.urlopen")
     def test_generation_configures_noninteractive_docker_access(self, mock_urlopen):
         files = valid_files()
         workflow_path = ".github/workflows/deploy.yml"

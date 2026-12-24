@@ -616,6 +616,59 @@ def _enforce_local_kubernetes_runner(workflow: str) -> str:
     return "".join(lines)
 
 
+def _enforce_local_tool_path(workflow: str) -> str:
+    lines = workflow.splitlines(keepends=True)
+    bounds = _job_bounds(lines, "deploy")
+    if bounds is None:
+        return workflow
+    deploy_index, job_end = bounds
+    deploy_job = "".join(lines[deploy_index + 1:job_end])
+    missing_paths = [
+        path
+        for path in ("$HOME/.local/bin", "$HOME/.docker/bin")
+        if path not in deploy_job
+    ]
+    if not missing_paths:
+        return workflow
+
+    path_commands = "".join(
+        f'          echo "{path}" >> "$GITHUB_PATH"\n'
+        for path in missing_paths
+    )
+    path_step = (
+        "      - name: Add local tools to PATH\n"
+        "        run: |\n"
+        + path_commands
+    )
+    step_index = next(
+        (
+            index
+            for index in range(deploy_index + 1, job_end)
+            if lines[index].startswith("      - ")
+        ),
+        None,
+    )
+    if step_index is not None:
+        lines.insert(step_index, path_step)
+        return "".join(lines)
+
+    steps_index = next(
+        (
+            index
+            for index in range(deploy_index + 1, job_end)
+            if re.match(r"^ {4}steps:", lines[index])
+        ),
+        None,
+    )
+    if steps_index is None:
+        lines.insert(deploy_index + 1, "    steps:\n" + path_step)
+    elif re.fullmatch(r" {4}steps:[ \t]*\[\][ \t]*(?:#.*)?\r?\n?", lines[steps_index]):
+        lines[steps_index:steps_index + 1] = ["    steps:\n" + path_step]
+    else:
+        lines.insert(steps_index + 1, path_step)
+    return "".join(lines)
+
+
 def _has_nodeport_summary(deploy_job: str) -> bool:
     rollout_position = deploy_job.find("kubectl rollout status")
     if rollout_position < 0:
@@ -1290,6 +1343,7 @@ def generate_project(requirements: str, model: str | None = None) -> dict[str, s
         workflow = _enforce_test_job_command(workflow, project_files)
         workflow = _enforce_deploy_needs_test(workflow)
         workflow = _enforce_local_kubernetes_runner(workflow)
+        workflow = _enforce_local_tool_path(workflow)
         workflow = _enforce_deploy_push_guard(workflow)
         workflow = _enforce_namespace_apply_order(workflow)
         service_name = _manifest_field(raw_files[service_path], "Service", "name")
