@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 
 from .generator import AgentError, generate_project
-from .repository import publish_repository, write_project
+from .repository import publish_repository, validate_publish_destination, write_project
 from .runner import setup_runner
 
 
@@ -76,8 +76,9 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("Use --confirm-security-risk for non-interactive runner setup.")
 
     try:
+        output = validate_publish_destination(args.output) if args.publish else args.output
         files = generate_project(args.requirements, args.model)
-        project = write_project(args.output, files)
+        project = write_project(output, files)
         print(f"Generated {len(files)} files in {project}")
         runner_setup_approved = False
         if args.publish:

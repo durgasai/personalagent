@@ -49,13 +49,16 @@ Authenticate the GitHub CLI first:
 ```sh
 gh auth login
 personalagent "Build a small task tracker" \
-  --output task-tracker \
+  --output ../task-tracker \
   --publish \
   --repo YOUR_GITHUB_NAME/task-tracker
 ```
 
 The CLI asks for confirmation before creating the public repository. For
 non-interactive use, `--confirm-publish` explicitly confirms that action.
+When running from inside a Git repository, choose an output path outside it
+(for example `../task-tracker`); the CLI rejects publishing a nested project
+to prevent creating a repository inside the current one.
 
 ## Local Kubernetes deployment
 
@@ -72,7 +75,7 @@ To generate, publish, and install the runner in one command:
 
 ```sh
 personalagent "Build a small task tracker" \
-  --output task-tracker \
+  --output ../task-tracker \
   --publish \
   --repo YOUR_GITHUB_NAME/task-tracker \
   --setup-runner
