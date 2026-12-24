@@ -47,6 +47,10 @@ to UTF-8 text contents. Do not include markdown fences or explanations.
 Include application source code, meaningful tests, a Dockerfile, README.md,
 k8s/namespace.yaml with a dedicated Namespace, k8s/deployment.yaml with a
 Deployment, k8s/service.yaml with a Service, and .github/workflows/deploy.yml.
+For task or todo trackers, implement stable task IDs, GET/POST/PUT/DELETE
+endpoints, a browser UI at "/", validation and tests for the API, and README
+curl examples for the supported operations. For Python projects, use Python
+3.11 and actions/setup-python@v5 in GitHub Actions.
 Give the Namespace a DNS-label name derived from the app name, use that same
 name for the Deployment and Service, and set the same metadata.namespace on the
 Deployment and Service. The Service must use type NodePort and the stable
@@ -583,6 +587,28 @@ def _enforce_test_job_command(workflow: str, files: dict[str, str]) -> str:
 
     lines.insert(job_end, test_step)
     return "".join(lines)
+
+
+def _enforce_python_runtime(workflow: str, files: dict[str, str]) -> str:
+    """Keep generated Python CI on a supported runtime and setup action."""
+    is_python_project = any(
+        path.endswith(".py")
+        or path in {"requirements.txt", "pyproject.toml", "Pipfile"}
+        for path in files
+    )
+    if not is_python_project:
+        return workflow
+
+    workflow = re.sub(
+        r"(?m)^(\s*-\s*uses:\s*actions/setup-python)@v\d+",
+        r"\1@v5",
+        workflow,
+    )
+    return re.sub(
+        r"(?m)^(\s*python-version:\s*)['\"]?3\.\d+['\"]?\s*$",
+        r"\g<1>3.11",
+        workflow,
+    )
 
 
 def _enforce_deploy_needs_test(workflow: str) -> str:
@@ -1485,6 +1511,7 @@ def generate_project(requirements: str, model: str | None = None) -> dict[str, s
         }
         workflow = _enforce_test_job_exists(workflow, project_files)
         workflow = _enforce_test_job_command(workflow, project_files)
+        workflow = _enforce_python_runtime(workflow, project_files)
         workflow = _enforce_deploy_needs_test(workflow)
         workflow = _enforce_local_kubernetes_runner(workflow)
         workflow = _enforce_local_tool_path(workflow)

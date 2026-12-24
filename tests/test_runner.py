@@ -137,6 +137,20 @@ class RunnerTests(unittest.TestCase):
                 setup_runner("owner/repository")
         run.assert_not_called()
 
+    def test_rejects_a_dedicated_kubeconfig_for_the_wrong_cluster(self):
+        with patch("personalagent.runner.platform.system", return_value="Darwin"), patch(
+            "personalagent.runner._run",
+            side_effect=["", "kind-another-cluster\n"],
+        ) as run:
+            with self.assertRaisesRegex(AgentError, "expected Kind cluster"):
+                setup_runner(
+                    "owner/repository",
+                    kubeconfig=Path("/tmp/task-tracker-config"),
+                    cluster_name="task-tracker",
+                )
+
+        self.assertEqual(run.call_count, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

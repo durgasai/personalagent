@@ -299,6 +299,29 @@ class ValidateFilesTests(unittest.TestCase):
         self.assertIn("    needs: test", workflow)
 
     @patch("personalagent.generator.urllib.request.urlopen")
+    def test_generation_uses_supported_python_action_and_runtime(self, mock_urlopen):
+        files = valid_files()
+        workflow_path = ".github/workflows/deploy.yml"
+        files[workflow_path] = files[workflow_path].replace(
+            "      - run: pytest\n",
+            "      - uses: actions/setup-python@v2\n"
+            "        with:\n"
+            "          python-version: '3.9'\n"
+            "      - run: pytest\n",
+        )
+        response_data = {"choices": [{"message": {"content": json.dumps({"files": files})}}]}
+        mock_response = mock_urlopen.return_value.__enter__.return_value
+        mock_response.read.return_value = json.dumps(response_data).encode("utf-8")
+
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "test-key"}, clear=False):
+            generated = generate_project("A Python app")
+
+        workflow = generated[workflow_path]
+        self.assertIn("actions/setup-python@v5", workflow)
+        self.assertIn("python-version: 3.11", workflow)
+        self.assertNotIn("python-version: '3.9'", workflow)
+
+    @patch("personalagent.generator.urllib.request.urlopen")
     def test_generation_adds_a_test_command_from_python_tests(self, mock_urlopen):
         files = valid_files()
         workflow_path = ".github/workflows/deploy.yml"

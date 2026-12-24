@@ -28,7 +28,13 @@ RUNNER_LABEL = "local-k8s"
 GITHUB_RUNNER_RELEASES = "repos/actions/runner/releases/latest"
 
 
-def setup_runner(repository: str, install_root: Path | None = None) -> Path:
+def setup_runner(
+    repository: str,
+    install_root: Path | None = None,
+    *,
+    kubeconfig: Path | None = None,
+    cluster_name: str | None = None,
+) -> Path:
     """Install a checksum-verified runner, register it, and start its macOS service."""
     if not REPOSITORY_NAME.fullmatch(repository):
         raise AgentError("Repository must use the OWNER/NAME format.")
@@ -36,15 +42,32 @@ def setup_runner(repository: str, install_root: Path | None = None) -> Path:
         raise AgentError("Automatic runner service setup currently supports macOS only.")
     asset_suffix = _runner_asset_suffix()
     _run(["gh", "auth", "status"], auth_check=True)
-    context = _run(["kubectl", "config", "current-context"]).strip()
-    if not context.startswith("kind-") or len(context) == len("kind-"):
-        raise AgentError("Automatic local image deployment currently requires an active Kind context.")
-    cluster = context.removeprefix("kind-")
+    if (kubeconfig is None) != (cluster_name is None):
+        raise AgentError("A dedicated cluster name and kubeconfig must be provided together.")
+    if kubeconfig is None:
+        context = _run(["kubectl", "config", "current-context"]).strip()
+        if not context.startswith("kind-") or len(context) == len("kind-"):
+            raise AgentError(
+                "Automatic local image deployment currently requires an active Kind context."
+            )
+        cluster = context.removeprefix("kind-")
+    else:
+        context = _run(
+            ["kubectl", "--kubeconfig", str(kubeconfig), "config", "current-context"]
+        ).strip()
+        cluster = cluster_name or ""
+        if context != f"kind-{cluster}":
+            raise AgentError(
+                f"Dedicated kubeconfig does not select the expected Kind cluster {cluster!r}."
+            )
     clusters = _run(["kind", "get", "clusters"]).splitlines()
     if cluster not in clusters:
         raise AgentError(f"Kind cluster {cluster!r} from the active context is not available.")
     _run(["docker", "info", "--format", "{{.ServerVersion}}"])
-    _run(["kubectl", "cluster-info"])
+    kubectl = ["kubectl"]
+    if kubeconfig is not None:
+        kubectl.extend(["--kubeconfig", str(kubeconfig)])
+    _run([*kubectl, "--context", context, "cluster-info"])
 
     release = _load_latest_release()
     asset = _find_asset(release, asset_suffix)
@@ -343,3 +366,8 @@ def _run(
         details = result.stderr.strip() or result.stdout.strip()
         raise AgentError(f"Command failed ({' '.join(arguments)}): {details}")
     return result.stdout
+
+
+def run_local_command(arguments: list[str], cwd: Path | None = None) -> str:
+    """Run a local Kind/Docker/Kubernetes command with the runner's PATH setup."""
+    return _run(arguments, cwd)

@@ -80,9 +80,9 @@ to prevent creating a repository inside the current one.
 
 The generated `.github/workflows/deploy.yml` runs tests before deploying on a
 self-hosted runner. It builds the app's Docker image on that runner, loads the
-image into the active Kind cluster, applies the dedicated Namespace, Deployment,
-and NodePort Service, and waits for the rollout. The deploy job is restricted
-to pushes to `main`, so
+image into the selected Kind cluster, applies the dedicated Namespace,
+Deployment, and NodePort Service, and waits for the rollout. The deploy job is
+restricted to pushes to `main`, so
 pull-request code cannot run on the self-hosted runner. The workflow uses a
 temporary Docker config for noninteractive public image pulls, avoiding a
 locked macOS Keychain.
@@ -90,17 +90,24 @@ locked macOS Keychain.
 To generate, publish, and install the runner in one command:
 
 ```sh
-personalagent "Build a small task tracker" \
+personalagent "Build a small task tracker with a CRUD REST API and browser UI" \
   --output ../task-tracker \
   --publish \
   --repo YOUR_GITHUB_NAME/task-tracker \
+  --setup-cluster \
   --setup-runner
 ```
 
-The command asks before creating the public repository and separately warns
-that its workflows will run as your Mac user. For non-interactive use, add
-`--confirm-publish --confirm-security-risk` only when you explicitly approve
-both actions.
+The command asks separately before creating the public repository, creating a
+dedicated Kind cluster, and registering a runner. The cluster gets a free host
+port in the `8080`-`8180` range, a separate kubeconfig under
+`~/.kube/personalagent/`, and a generated Kind config in the project. Its
+workflow uses that kubeconfig without changing your active kubectl context.
+For non-interactive use, explicitly approve all three actions with
+`--confirm-publish --confirm-cluster-setup --confirm-security-risk`.
+With the complete `--setup-cluster --setup-runner` flow, the CLI waits for the
+Actions run for the published commit, then checks the local application URL.
+Task-tracker/browser-UI requests must return a successful HTTP response at `/`.
 
 ### Automatically set up a runner on macOS
 
@@ -127,19 +134,20 @@ runner with the `local-k8s` label and require the active `kubectl` context to
 be named `kind-<cluster-name>`.
 
 After deployment, the GitHub Actions run summary shows the local URL. The
-generated Service uses NodePort `30080`; the current `news-agent` Kind
-cluster maps that to host port `8080`. The workflow checks whether NodePort
-`30080` is already assigned before applying the Service; Kubernetes still
-rejects concurrent conflicts. A browser on this Mac can use:
+generated Service uses NodePort `30080`; with `--setup-cluster`, the host port
+is selected when the dedicated cluster is created. The workflow checks whether
+NodePort `30080` is already assigned before applying the Service; Kubernetes
+still rejects concurrent conflicts. A browser on this Mac can open the URL
+printed by the CLI and the Actions summary, for example:
 
 ```sh
-open http://localhost:8080
+open http://localhost:8081
 ```
 
-This URL is for the Mac running Kind; NodePort alone does not create a public
-internet endpoint. The current Docker mapping binds to `0.0.0.0:8080`, so
-other devices on the LAN may also reach it depending on the host firewall.
-The workflow discovers the host port mapping and prints the URL after rollout.
+The actual port may differ. This URL is for the Mac running Kind; NodePort
+alone does not create a public internet endpoint. LAN access depends on the
+host binding and firewall. The workflow discovers the host port mapping and
+prints the URL after rollout.
 
 ## Test this agent
 
