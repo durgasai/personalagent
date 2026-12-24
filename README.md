@@ -16,8 +16,20 @@ runner with access to your local Kubernetes cluster.
 
 ## Install
 
+Check which Python command is available and confirm it is version 3.10 or
+newer:
+
+```sh
+python --version
+python3 --version
+```
+
+Use the matching command below (`python` or `python3`):
+
 ```sh
 python -m pip install .
+# Or:
+python3 -m pip install .
 ```
 
 The OpenAI connection uses `certifi`'s CA bundle and verifies TLS certificates.
@@ -129,4 +141,6 @@ The workflow discovers the host port mapping and prints the URL after rollout.
 
 ```sh
 python -m unittest discover -s tests -v
+# Or:
+python3 -m unittest discover -s tests -v
 ```
