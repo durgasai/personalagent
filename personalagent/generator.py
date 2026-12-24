@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 import ssl
 import urllib.error
 import urllib.request
@@ -31,6 +32,9 @@ REQUIRED_FILES = {
 }
 TEST_COMMAND = re.compile(
     r"\b(pytest|tox|unittest|npm\s+(?:run\s+)?test|"
+    r"pnpm\s+(?:run\s+)?test|yarn\s+(?:run\s+)?test|bun\s+test|"
+    r"npx\s+(?:jest|vitest|playwright)(?:\s+(?:run|test))?|"
+    r"node\s+--test|npx\s+mocha|phpunit|bundle\s+exec\s+rspec|"
     r"go\s+test|cargo\s+test|mvn\s+test|gradle\s+test|"
     r"dotnet\s+test|make\s+test)\b",
     re.IGNORECASE,
@@ -52,7 +56,9 @@ The workflow must define a
 "test" job and a "deploy" job; deploy must depend on test and run on a
 self-hosted runner labeled "local-k8s", and deploy must run only when
 github.event_name is "push" and github.ref is "refs/heads/main" so pull-request
-code cannot execute on the local runner. In deploy, apply namespace.yaml before
+code cannot execute on the local runner. Set this job-level condition exactly:
+if: github.event_name == 'push' && github.ref == 'refs/heads/main'. In deploy,
+apply namespace.yaml before
 the other manifests, then set the image and wait for rollout with
 "--namespace <namespace-name>". After a successful rollout, discover the host
 port mapped to 30080/tcp on "${cluster}-control-plane" with "docker port" and
@@ -171,21 +177,7 @@ def validate_files(raw_files: Any) -> dict[str, str]:
         or namespace_apply > service_apply
     ):
         raise AgentError("The workflow must apply the namespace before the application manifests.")
-    nodeport_check = deploy_job.find("kubectl get services --all-namespaces")
-    check_block = deploy_job[nodeport_check:service_apply] if nodeport_check >= 0 else ""
-    if (
-        nodeport_check < 0
-        or nodeport_check > service_apply
-        or "30080" not in check_block
-        or "own_service" not in check_block
-        or "awk" not in check_block
-        or '$i == "30080"' not in check_block
-        or "already assigned" not in check_block
-        or ".metadata.namespace" not in check_block
-        or ".metadata.name" not in check_block
-        or ".nodePort" not in check_block
-        or not re.search(r"\$1\s*!=\s*own_service", check_block)
-    ):
+    if not _has_nodeport_availability_check(deploy_job):
         raise AgentError("The workflow must check NodePort 30080 availability before applying the Service.")
     if not re.search(r"\bdocker\s+build\b", deploy_job):
         raise AgentError("The deploy workflow must build the application Docker image.")
@@ -195,16 +187,9 @@ def validate_files(raw_files: Any) -> dict[str, str]:
         raise AgentError("The deploy workflow must update the Deployment to use its built image.")
     if not re.search(r"\bkubectl\s+rollout\s+status\b", deploy_job):
         raise AgentError("The deploy workflow must wait for the Kubernetes rollout.")
-    if "--namespace" not in deploy_job:
-        raise AgentError("The deploy job must operate on the application in its dedicated namespace.")
     if "$HOME/.local/bin" not in deploy_job or "$HOME/.docker/bin" not in deploy_job:
         raise AgentError("The deploy workflow must add the local Kind and Docker tool directories to PATH.")
-    if (
-        "docker context inspect" not in deploy_job
-        or "DOCKER_HOST" not in deploy_job
-        or "DOCKER_CONFIG" not in deploy_job
-        or "RUNNER_TEMP" not in deploy_job
-    ):
+    if not _has_noninteractive_docker_access(deploy_job):
         raise AgentError("The deploy workflow must configure noninteractive Docker access for the self-hosted runner.")
     if not TEST_COMMAND.search(test_job):
         raise AgentError("The deploy workflow must include a recognizable test command.")
@@ -220,8 +205,7 @@ def validate_files(raw_files: Any) -> dict[str, str]:
     namespace_name = _manifest_field(files["k8s/namespace.yaml"], "Namespace", "name")
     if (
         namespace_name is None
-        or len(namespace_name) > 63
-        or not re.fullmatch(r"[a-z0-9](?:[-a-z0-9]*[a-z0-9])?", namespace_name)
+        or not _valid_dns_label(namespace_name)
     ):
         raise AgentError("k8s/namespace.yaml must define a Namespace with a valid DNS-label name.")
     if (
@@ -231,20 +215,16 @@ def validate_files(raw_files: Any) -> dict[str, str]:
         or _manifest_field(files["k8s/service.yaml"], "Service", "namespace") != namespace_name
     ):
         raise AgentError("The Deployment and Service must share the app name and dedicated Namespace.")
+    if (
+        not _command_uses_namespace(deploy_job, r"set\s+image", namespace_name)
+        or not _command_uses_namespace(deploy_job, r"rollout\s+status", namespace_name)
+    ):
+        raise AgentError("The deploy job must operate on the application in its dedicated namespace.")
     if not re.search(r"(?m)^[ \t]{2}type:\s*NodePort\s*$", files["k8s/service.yaml"]):
         raise AgentError("k8s/service.yaml must expose the application as a NodePort Service.")
     if not re.search(r"(?m)^[ \t]+nodePort:\s*30080\s*$", files["k8s/service.yaml"]):
         raise AgentError("The NodePort Service must use the stable port 30080.")
-    rollout_position = deploy_job.find("kubectl rollout status")
-    summary_position = deploy_job.find("GITHUB_STEP_SUMMARY")
-    if (
-        "docker port" not in deploy_job
-        or "30080/tcp" not in deploy_job
-        or summary_position < 0
-        or summary_position < rollout_position
-        or "localhost" not in deploy_job
-        or "host_port" not in deploy_job
-    ):
+    if not _has_nodeport_summary(deploy_job):
         raise AgentError("The workflow must publish the local NodePort URL in its run summary.")
     if "NodePort" not in files["README.md"] or "localhost" not in files["README.md"]:
         raise AgentError("README.md must explain how to access the application through its local NodePort URL.")
@@ -277,12 +257,870 @@ def _manifest_field(manifest: str, kind: str, field: str) -> str | None:
     return None
 
 
+def _valid_dns_label(value: str) -> bool:
+    return len(value) <= 63 and re.fullmatch(
+        r"[a-z0-9](?:[-a-z0-9]*[a-z0-9])?",
+        value,
+    ) is not None
+
+
 def _job_block(workflow: str, name: str) -> str | None:
     match = re.search(
-        rf"(?ms)^  {re.escape(name)}:[ \t]*\n(.*?)(?=^  [A-Za-z0-9_-]+:[ \t]*$|\Z)",
+        rf"(?ms)^  {re.escape(name)}:[ \t]*(?:\#[^\r\n]*)?\r?\n(.*?)(?=^  [A-Za-z0-9_-]+:[ \t]*(?:\#[^\r\n]*)?\r?$|\Z)",
         workflow,
     )
     return match.group(1) if match else None
+
+
+def _job_bounds(lines: list[str], name: str) -> tuple[int, int] | None:
+    job_header = re.compile(rf"  {re.escape(name)}:[ \t]*(?:#[^\r\n]*)?\r?")
+    job_index = next(
+        (index for index, line in enumerate(lines) if job_header.fullmatch(line.rstrip("\n"))),
+        None,
+    )
+    if job_index is None:
+        return None
+    job_end = next(
+        (
+            index
+            for index in range(job_index + 1, len(lines))
+            if re.fullmatch(r"  [A-Za-z0-9_-]+:[ \t]*(?:#[^\r\n]*)?", lines[index].rstrip("\r\n"))
+        ),
+        len(lines),
+    )
+    return job_index, job_end
+
+
+def _workflow_jobs(workflow: str) -> list[tuple[str, str]]:
+    jobs_header = re.search(r"(?m)^jobs:[ \t]*(?:#.*)?\r?$", workflow)
+    if jobs_header is None:
+        return []
+    jobs_start = workflow.find("\n", jobs_header.end()) + 1
+    headers = list(
+        re.finditer(
+            r"(?m)^  ([A-Za-z0-9_-]+):[ \t]*(?:#.*)?\r?$",
+            workflow[jobs_start:],
+        )
+    )
+    return [
+        (
+            header.group(1),
+            workflow[
+                jobs_start + header.end():
+                jobs_start + (headers[index + 1].start() if index + 1 < len(headers) else len(workflow) - jobs_start)
+            ],
+        )
+        for index, header in enumerate(headers)
+    ]
+
+
+def _enforce_workflow_job_names(workflow: str) -> str:
+    jobs = _workflow_jobs(workflow)
+    names = {name for name, _ in jobs}
+    if "test" not in names:
+        test_aliases = {
+            "tests",
+            "testing",
+            "unit-test",
+            "unit-tests",
+            "unit_tests",
+            "test-job",
+            "ci-tests",
+        }
+        test_candidates = [
+            name
+            for name, block in jobs
+            if name != "deploy"
+            and (name in test_aliases or TEST_COMMAND.search(block))
+            and not re.search(r"\b(kubectl\s+apply|kind\s+load)\b", block)
+        ]
+        if test_candidates:
+            candidate = next(
+                (name for name in ("tests", "testing", "unit-tests", "test-job", "build")
+                 if name in test_candidates),
+                test_candidates[0],
+            )
+            workflow = re.sub(
+                rf"(?m)^  {re.escape(candidate)}:",
+                "  test:",
+                workflow,
+                count=1,
+            )
+
+    jobs = _workflow_jobs(workflow)
+    names = {name for name, _ in jobs}
+    if "deploy" not in names:
+        deploy_candidates = [
+            name
+            for name, block in jobs
+            if name != "test" and re.search(r"\b(kubectl\s+apply|kind\s+load)\b", block)
+        ]
+        if deploy_candidates:
+            candidate = next(
+                (name for name in ("deployment", "release", "publish", "deploy-job")
+                 if name in deploy_candidates),
+                deploy_candidates[0],
+            )
+            workflow = re.sub(
+                rf"(?m)^  {re.escape(candidate)}:",
+                "  deploy:",
+                workflow,
+                count=1,
+            )
+    return workflow
+
+
+def _infer_test_command(files: dict[str, str]) -> str | None:
+    package_content = files.get("package.json")
+    package_data: dict[str, Any] = {}
+    if package_content is not None:
+        try:
+            parsed_package = json.loads(package_content)
+        except json.JSONDecodeError as error:
+            raise AgentError("Generated package.json is invalid; cannot infer its test command.") from error
+        package_data = parsed_package if isinstance(parsed_package, dict) else {}
+        scripts = package_data.get("scripts", {})
+        if isinstance(scripts, dict) and scripts.get("test"):
+            return "npm test"
+        dependencies = {
+            **(package_data.get("dependencies", {}) if isinstance(package_data.get("dependencies"), dict) else {}),
+            **(package_data.get("devDependencies", {}) if isinstance(package_data.get("devDependencies"), dict) else {}),
+        }
+        javascript_tests = {
+            path: content
+            for path, content in files.items()
+            if re.search(r"\.(?:test|spec)\.[cm]?[jt]sx?$", path)
+            or (path.startswith(("tests/", "test/")) and path.endswith((".js", ".cjs", ".mjs")))
+        }
+        test_sources = "\n".join(javascript_tests.values())
+        if javascript_tests:
+            if "vitest" in dependencies or "from 'vitest'" in test_sources or 'from "vitest"' in test_sources:
+                return "npx vitest run"
+            if "jest" in dependencies or "@jest/globals" in test_sources:
+                return "npx jest"
+            if "playwright" in dependencies or "@playwright/test" in test_sources:
+                return "npx playwright test"
+            if "mocha" in dependencies or "from 'mocha'" in test_sources or 'from "mocha"' in test_sources:
+                return "npx mocha"
+            return "node --test"
+
+    if "go.mod" in files:
+        return "go test ./..."
+    if "Cargo.toml" in files:
+        return "cargo test"
+    if "pom.xml" in files:
+        return "mvn test"
+    if any(path in files for path in ("gradlew", "build.gradle", "build.gradle.kts")):
+        return "./gradlew test" if "gradlew" in files else "gradle test"
+    if any(path.endswith((".csproj", ".sln")) for path in files):
+        return "dotnet test"
+    if re.search(r"(?m)^test\s*:", files.get("Makefile", "")):
+        return "make test"
+
+    python_tests = {
+        path: content
+        for path, content in files.items()
+        if path.endswith(".py")
+        and (
+            path.startswith(("tests/", "test/"))
+            or PurePosixPath(path).name.startswith("test")
+            or PurePosixPath(path).name.endswith("_test.py")
+        )
+    }
+    if python_tests:
+        test_sources = "\n".join(python_tests.values())
+        dependency_files = "\n".join(
+            content
+            for path, content in files.items()
+            if path.endswith((".txt", ".toml", ".cfg"))
+        )
+        if "pytest" in test_sources or re.search(r"(?im)^\s*pytest(?:[<=>~!].*)?$", dependency_files):
+            return "pytest"
+        if "unittest" in test_sources or re.search(r"\bclass\s+Test\w+\s*\(", test_sources):
+            return "python -m unittest discover"
+        if re.search(r"(?m)^\s*def\s+test_\w+\s*\(", test_sources):
+            return "pytest"
+        return "python -m unittest discover"
+    return None
+
+
+def _enforce_test_job_command(workflow: str, files: dict[str, str]) -> str:
+    test_job = _job_block(workflow, "test")
+    if test_job is None or TEST_COMMAND.search(test_job):
+        return workflow
+    test_command = _infer_test_command(files)
+    if test_command is None:
+        return workflow
+
+    lines = workflow.splitlines(keepends=True)
+    test_index = next(
+        (
+            index
+            for index, line in enumerate(lines)
+            if re.fullmatch(r"  test:[ \t]*(?:#[^\r\n]*)?\r?", line.rstrip("\n"))
+        ),
+        None,
+    )
+    if test_index is None:
+        return workflow
+    job_end = next(
+        (
+            index
+            for index in range(test_index + 1, len(lines))
+            if re.fullmatch(
+                r"  [A-Za-z0-9_-]+:[ \t]*(?:#[^\r\n]*)?",
+                lines[index].rstrip("\r\n"),
+            )
+        ),
+        len(lines),
+    )
+    test_step = (
+        "      - name: Run project tests\n"
+        f"        run: {test_command}\n"
+    )
+    steps_index = next(
+        (
+            index
+            for index in range(test_index + 1, job_end)
+            if re.match(r"^ {4}steps:", lines[index])
+        ),
+        None,
+    )
+    if steps_index is None:
+        lines.insert(test_index + 1, "    steps:\n" + test_step)
+        return "".join(lines)
+    if re.fullmatch(r" {4}steps:[ \t]*\[\][ \t]*(?:#.*)?\r?\n?", lines[steps_index]):
+        lines[steps_index:steps_index + 1] = ["    steps:\n" + test_step]
+        return "".join(lines)
+
+    lines.insert(job_end, test_step)
+    return "".join(lines)
+
+
+def _enforce_deploy_needs_test(workflow: str) -> str:
+    if _job_block(workflow, "test") is None or _job_block(workflow, "deploy") is None:
+        return workflow
+    lines = workflow.splitlines(keepends=True)
+    deploy_index = next(
+        (
+            index
+            for index, line in enumerate(lines)
+            if re.match(r"^  deploy:[ \t]*(?:#.*)?(?:\r?\n)?$", line)
+        ),
+        None,
+    )
+    if deploy_index is None:
+        return workflow
+    job_end = next(
+        (
+            index
+            for index in range(deploy_index + 1, len(lines))
+            if re.fullmatch(r"  [A-Za-z0-9_-]+:[ \t]*(?:#.*)?\r?", lines[index].rstrip("\n"))
+        ),
+        len(lines),
+    )
+    needs_index = next(
+        (
+            index
+            for index in range(deploy_index + 1, job_end)
+            if re.match(r"^ {4}needs:", lines[index])
+        ),
+        None,
+    )
+    needs_line = "    needs: test\n"
+    if needs_index is None:
+        lines.insert(deploy_index + 1, needs_line)
+        return "".join(lines)
+    needs_end = needs_index + 1
+    if re.fullmatch(r" {4}needs:[ \t]*(?:#.*)?\r?\n?", lines[needs_index]):
+        while needs_end < job_end and (
+            not lines[needs_end].strip() or lines[needs_end].startswith("     ")
+        ):
+            needs_end += 1
+    lines[needs_index:needs_end] = [needs_line]
+    return "".join(lines)
+
+
+def _has_nodeport_availability_check(deploy_job: str) -> bool:
+    nodeport_check = deploy_job.find("kubectl get services --all-namespaces")
+    service_apply = deploy_job.find("k8s/service.yaml")
+    check_block = deploy_job[nodeport_check:service_apply] if nodeport_check >= 0 else ""
+    return (
+        nodeport_check >= 0
+        and service_apply >= 0
+        and nodeport_check < service_apply
+        and "30080" in check_block
+        and "own_service" in check_block
+        and "awk" in check_block
+        and '$i == "30080"' in check_block
+        and "already assigned" in check_block
+        and ".metadata.namespace" in check_block
+        and ".metadata.name" in check_block
+        and ".nodePort" in check_block
+        and re.search(r"\$1\s*!=\s*own_service", check_block) is not None
+    )
+
+
+def _has_noninteractive_docker_access(deploy_job: str) -> bool:
+    return (
+        "docker context inspect" in deploy_job
+        and "DOCKER_HOST" in deploy_job
+        and "DOCKER_CONFIG" in deploy_job
+        and "RUNNER_TEMP" in deploy_job
+    )
+
+
+def _enforce_local_kubernetes_runner(workflow: str) -> str:
+    lines = workflow.splitlines(keepends=True)
+    deploy_index = next(
+        (
+            index
+            for index, line in enumerate(lines)
+            if re.fullmatch(r"  deploy:[ \t]*(?:#[^\r\n]*)?\r?", line.rstrip("\n"))
+        ),
+        None,
+    )
+    if deploy_index is None:
+        return workflow
+    job_end = next(
+        (
+            index
+            for index in range(deploy_index + 1, len(lines))
+            if re.fullmatch(
+                r"  [A-Za-z0-9_-]+:[ \t]*(?:#[^\r\n]*)?",
+                lines[index].rstrip("\r\n"),
+            )
+        ),
+        len(lines),
+    )
+    selector_index = next(
+        (
+            index
+            for index in range(deploy_index + 1, job_end)
+            if re.match(r"^ {4}runs-on:", lines[index])
+        ),
+        None,
+    )
+    runner_selector = "    runs-on: [self-hosted, local-k8s]\n"
+    if selector_index is None:
+        lines.insert(deploy_index + 1, runner_selector)
+        return "".join(lines)
+
+    selector_end = selector_index + 1
+    if re.fullmatch(r" {4}runs-on:[ \t]*(?:#[^\r\n]*)?\r?\n?", lines[selector_index]):
+        while selector_end < job_end and (
+            not lines[selector_end].strip() or lines[selector_end].startswith("     ")
+        ):
+            selector_end += 1
+    lines[selector_index:selector_end] = [runner_selector]
+    return "".join(lines)
+
+
+def _has_nodeport_summary(deploy_job: str) -> bool:
+    rollout_position = deploy_job.find("kubectl rollout status")
+    if rollout_position < 0:
+        return False
+    post_rollout = deploy_job[rollout_position:]
+    return (
+        "docker port" in post_rollout
+        and "30080/tcp" in post_rollout
+        and "GITHUB_STEP_SUMMARY" in post_rollout
+        and "localhost" in post_rollout
+        and "host_port" in post_rollout
+    )
+
+
+def _command_uses_namespace(deploy_job: str, command: str, namespace: str) -> bool:
+    namespace_flag = re.compile(
+        r"(?:--namespace|-n)(?:[ \t]+|=)(?:\"([^\"]+)\"|'([^']+)'|([^\s\\]+))"
+    )
+    matches = list(re.finditer(rf"\bkubectl\s+{command}\b([^\r\n]*)", deploy_job))
+    if not matches:
+        return False
+    for match in matches:
+        flag = namespace_flag.search(match.group(1))
+        if flag is None or next(value for value in flag.groups() if value is not None) != namespace:
+            return False
+    return True
+
+
+def _enforce_deployment_namespace_flags(workflow: str, namespace: str) -> str:
+    if not _valid_dns_label(namespace):
+        return workflow
+    lines = workflow.splitlines(keepends=True)
+    bounds = _job_bounds(lines, "deploy")
+    if bounds is None:
+        return workflow
+    deploy_index, job_end = bounds
+    namespace_flag = re.compile(
+        r"(?:--namespace|-n)(?:[ \t]+|=)(?:\"[^\"]*\"|'[^']*'|[^\s\\]+)"
+    )
+    commands = re.compile(r"\bkubectl\s+(?:set\s+image|rollout\s+status)\b")
+    for index in range(deploy_index + 1, job_end):
+        if not commands.search(lines[index]):
+            continue
+        command_end = index
+        while (
+            command_end + 1 < job_end
+            and lines[command_end].rstrip("\r\n").rstrip().endswith("\\")
+        ):
+            command_end += 1
+        flag_line = next(
+            (line_index for line_index in range(index, command_end + 1)
+             if namespace_flag.search(lines[line_index])),
+            None,
+        )
+        if flag_line is not None:
+            lines[flag_line] = namespace_flag.sub(
+                f"--namespace {namespace}",
+                lines[flag_line],
+                count=1,
+            )
+        else:
+            line = lines[index]
+            newline = "\n" if line.endswith("\n") else ""
+            content = line.rstrip("\r\n")
+            if content.rstrip().endswith("\\"):
+                content = content.rstrip()[:-1].rstrip() + f" --namespace {namespace} \\"
+            else:
+                content += f" --namespace {namespace}"
+            lines[index] = content + newline
+    return "".join(lines)
+
+
+def _enforce_noninteractive_docker_access(workflow: str) -> str:
+    lines = workflow.splitlines(keepends=True)
+    bounds = _job_bounds(lines, "deploy")
+    if bounds is None:
+        return workflow
+    deploy_index, job_end = bounds
+    deploy_job = "".join(lines[deploy_index + 1:job_end])
+    if _has_noninteractive_docker_access(deploy_job):
+        return workflow
+
+    docker_build = re.search(r"\bdocker\s+build\b", deploy_job)
+    if docker_build is None:
+        return workflow
+    docker_build_line = (
+        deploy_index
+        + 1
+        + deploy_job[:docker_build.start()].count("\n")
+    )
+    step_start = next(
+        (
+            index
+            for index in range(docker_build_line, deploy_index, -1)
+            if lines[index].startswith("      - ")
+        ),
+        None,
+    )
+    if step_start is None:
+        return workflow
+
+    setup_step = """\
+      - name: Configure noninteractive Docker access
+        run: |
+          docker_context="$(docker context show)"
+          docker_host="$(docker context inspect "$docker_context" --format '{{.Endpoints.docker.Host}}')"
+          if [ -z "$docker_host" ]; then echo "Docker context has no endpoint" >&2; exit 1; fi
+          docker_config="$(mktemp -d "$RUNNER_TEMP/docker-config.XXXXXX")"
+          printf 'DOCKER_HOST=%s\\n' "$docker_host" >> "$GITHUB_ENV"
+          printf 'DOCKER_CONFIG=%s\\n' "$docker_config" >> "$GITHUB_ENV"
+"""
+    lines.insert(step_start, setup_step)
+    return "".join(lines)
+
+
+def _enforce_namespace_apply_order(workflow: str) -> str:
+    lines = workflow.splitlines(keepends=True)
+    bounds = _job_bounds(lines, "deploy")
+    if bounds is None:
+        return workflow
+    deploy_index, job_end = bounds
+    deploy_job = "".join(lines[deploy_index + 1:job_end])
+    namespace_apply = deploy_job.find("kubectl apply -f k8s/namespace.yaml")
+    deployment_apply = deploy_job.find("kubectl apply -f k8s/deployment.yaml")
+    service_apply = deploy_job.find("k8s/service.yaml")
+    if (
+        namespace_apply >= 0
+        and deployment_apply >= 0
+        and service_apply >= 0
+        and namespace_apply < deployment_apply
+        and namespace_apply < service_apply
+    ):
+        return workflow
+
+    application_manifest_line = next(
+        (
+            index
+            for index in range(deploy_index + 1, job_end)
+            if "k8s/deployment.yaml" in lines[index] or "k8s/service.yaml" in lines[index]
+        ),
+        None,
+    )
+    if application_manifest_line is None:
+        return workflow
+    step_start = next(
+        (
+            index
+            for index in range(application_manifest_line, deploy_index, -1)
+            if lines[index].startswith("      - ")
+        ),
+        None,
+    )
+    if step_start is None:
+        return workflow
+
+    namespace_step = (
+        "      - name: Apply Kubernetes namespace\n"
+        "        run: kubectl apply -f k8s/namespace.yaml\n"
+    )
+    lines.insert(step_start, namespace_step)
+    return "".join(lines)
+
+
+def _enforce_nodeport_availability_check(
+    workflow: str,
+    service_name: str,
+    namespace: str,
+) -> str:
+    if not _valid_dns_label(service_name) or not _valid_dns_label(namespace):
+        return workflow
+
+    lines = workflow.splitlines(keepends=True)
+    bounds = _job_bounds(lines, "deploy")
+    if bounds is None:
+        return workflow
+    deploy_index, job_end = bounds
+    deploy_job = "".join(lines[deploy_index + 1:job_end])
+    if _has_nodeport_availability_check(deploy_job):
+        return workflow
+
+    service_apply_line = next(
+        (
+            index
+            for index in range(deploy_index + 1, job_end)
+            if "k8s/service.yaml" in lines[index]
+        ),
+        None,
+    )
+    if service_apply_line is None:
+        return workflow
+    step_start = next(
+        (
+            index
+            for index in range(service_apply_line, deploy_index, -1)
+            if lines[index].startswith("      - ")
+        ),
+        None,
+    )
+    if step_start is None:
+        return workflow
+
+    own_service = f"{namespace}/{service_name}"
+    preflight = (
+        "      - name: Check NodePort availability\n"
+        "        run: |\n"
+        f'          own_service="{own_service}"\n'
+        "          services=\"$(kubectl get services --all-namespaces -o jsonpath='{range .items[*]}{.metadata.namespace}{\"/\"}{.metadata.name}{\" \"}{range .spec.ports[*]}{.nodePort}{\" \"}{end}{\"\\n\"}{end}')\"\n"
+        "          if printf '%s\\n' \"$services\" | awk -v own_service=\"$own_service\" '$1 != own_service { for (i=2; i<=NF; i++) if ($i == \"30080\") found=1 } END { exit !found }'; then\n"
+        "            echo 'NodePort 30080 is already assigned' >&2\n"
+        "            exit 1\n"
+        "          fi\n"
+    )
+    lines.insert(step_start, preflight)
+    return "".join(lines)
+
+
+def _enforce_nodeport_summary(workflow: str) -> str:
+    deploy_job = _job_block(workflow, "deploy")
+    if deploy_job is None or _has_nodeport_summary(deploy_job):
+        return workflow
+
+    lines = workflow.splitlines(keepends=True)
+    bounds = _job_bounds(lines, "deploy")
+    if bounds is None:
+        return workflow
+    deploy_index, job_end = bounds
+    rollout_line = next(
+        (
+            index
+            for index in range(deploy_index + 1, job_end)
+            if "kubectl rollout status" in lines[index]
+        ),
+        None,
+    )
+    if rollout_line is None:
+        return workflow
+    rollout_step = next(
+        (
+            index
+            for index in range(rollout_line, deploy_index, -1)
+            if lines[index].startswith("      - ")
+        ),
+        None,
+    )
+    if rollout_step is None:
+        return workflow
+    summary_step_end = next(
+        (
+            index
+            for index in range(rollout_step + 1, job_end)
+            if lines[index].startswith("      - ")
+        ),
+        job_end,
+    )
+    summary_step = """\
+      - name: Summarize local NodePort URL
+        run: |
+          context="$(kubectl config current-context)"
+          case "$context" in
+            kind-*) cluster="${context#kind-}" ;;
+            *) echo "Expected a Kind context, got $context" >&2; exit 1 ;;
+          esac
+          if ! mapping="$(docker port "${cluster}-control-plane" 30080/tcp)"; then
+            echo "Could not read the Kind host-port mapping for NodePort 30080" >&2
+            exit 1
+          fi
+          host_port="$(printf '%s\\n' "$mapping" | awk -F: 'NF { port=$NF } END { print port }')"
+          if [ -z "$host_port" ]; then
+            echo "No host-port mapping found for NodePort 30080" >&2
+            exit 1
+          fi
+          printf 'http://localhost:%s\\n' "$host_port" >> "$GITHUB_STEP_SUMMARY"
+"""
+    lines.insert(summary_step_end, summary_step)
+    return "".join(lines)
+
+
+def _docker_build_image(deploy_job: str) -> str | None:
+    build_start = deploy_job.find("docker build")
+    if build_start < 0:
+        return None
+    step_end = re.search(r"(?m)^      - ", deploy_job[build_start:])
+    build_step = (
+        deploy_job[build_start:build_start + step_end.start()]
+        if step_end
+        else deploy_job[build_start:]
+    )
+    build_step = re.sub(r"\\\r?\n[ \t]*", " ", build_step)
+    try:
+        tokens = shlex.split(build_step)
+    except ValueError:
+        return None
+    if len(tokens) < 2 or tokens[0] != "docker" or tokens[1] != "build":
+        return None
+
+    image = None
+    following_token = 0
+    for index, token in enumerate(tokens):
+        if token in {"-t", "--tag"} and index + 1 < len(tokens):
+            image = tokens[index + 1]
+            following_token = index + 2
+        elif token.startswith("--tag="):
+            image = token.partition("=")[2]
+            following_token = index + 1
+        elif token.startswith("-t") and len(token) > 2:
+            image = token[2:]
+            following_token = index + 1
+        if image is not None:
+            break
+    if image is None:
+        return None
+
+    if "${{" in image and "}}" not in image:
+        for token in tokens[following_token:]:
+            image += " " + token
+            if "}}" in token:
+                break
+    safe_image = re.sub(
+        r"\$\{GITHUB_SHA\}|\$GITHUB_SHA|\$\{\{\s*github\.sha\s*\}\}",
+        "",
+        image,
+    )
+    if (
+        len(image) > 255
+        or not re.fullmatch(r"[A-Za-z0-9._/:@-]+", safe_image)
+        or "$" in safe_image
+    ):
+        return None
+    return image
+
+
+def _kind_load_image(deploy_job: str) -> str | None:
+    load_start = deploy_job.find("kind load docker-image")
+    if load_start < 0:
+        return None
+    step_end = re.search(r"(?m)^      - ", deploy_job[load_start:])
+    load_step = (
+        deploy_job[load_start:load_start + step_end.start()]
+        if step_end
+        else deploy_job[load_start:]
+    )
+    try:
+        tokens = shlex.split(re.sub(r"\\\r?\n[ \t]*", " ", load_step))
+    except ValueError:
+        return None
+    if len(tokens) < 4 or tokens[:3] != ["kind", "load", "docker-image"]:
+        return None
+
+    image = tokens[3]
+    if "${{" in image and "}}" not in image:
+        for token in tokens[4:]:
+            image += " " + token
+            if "}}" in token:
+                break
+    safe_image = re.sub(
+        r"\$\{GITHUB_SHA\}|\$GITHUB_SHA|\$\{\{\s*github\.sha\s*\}\}",
+        "",
+        image,
+    )
+    if (
+        len(image) > 255
+        or not re.fullmatch(r"[A-Za-z0-9._/:@-]+", safe_image)
+        or "$" in safe_image
+    ):
+        return None
+    return image
+
+
+def _deployment_container_name(manifest: str) -> str | None:
+    match = re.search(
+        r"(?ms)^[ \t]*containers:[ \t]*\n[ \t]+-[ \t]+name:[ \t]*([A-Za-z0-9.-]+)",
+        manifest,
+    )
+    return match.group(1) if match else None
+
+
+def _enforce_deploy_image_update(
+    workflow: str,
+    deployment_manifest: str,
+    deployment_name: str,
+    namespace: str,
+) -> str:
+    deploy_job = _job_block(workflow, "deploy")
+    if deploy_job is None:
+        return workflow
+    image = _docker_build_image(deploy_job)
+    if image is not None and re.search(r"\bkubectl\s+set\s+image\b", deploy_job):
+        return workflow
+
+    container_name = _deployment_container_name(deployment_manifest)
+    if (
+        container_name is None
+        or not _valid_dns_label(container_name)
+        or not _valid_dns_label(deployment_name)
+        or not _valid_dns_label(namespace)
+    ):
+        return workflow
+
+    needs_build = image is None
+    if image is None:
+        image = _kind_load_image(deploy_job) or f"personalagent/{namespace}:${{GITHUB_SHA}}"
+
+    lines = workflow.splitlines(keepends=True)
+    bounds = _job_bounds(lines, "deploy")
+    if bounds is None:
+        return workflow
+    deploy_index, job_end = bounds
+    rollout_line = next(
+        (
+            index
+            for index in range(deploy_index + 1, job_end)
+            if "kubectl rollout status" in lines[index]
+        ),
+        None,
+    )
+    if rollout_line is None:
+        return workflow
+    step_start = next(
+        (
+            index
+            for index in range(rollout_line, deploy_index, -1)
+            if lines[index].startswith("      - ")
+        ),
+        None,
+    )
+    if step_start is None:
+        return workflow
+
+    context_setup = (
+        '          context="$(kubectl config current-context)"\n'
+        '          case "$context" in\n'
+        '            kind-*) cluster="${context#kind-}" ;;\n'
+        '            *) echo "Expected a Kind context, got $context" >&2; exit 1 ;;\n'
+        "          esac\n"
+    )
+    image_commands = (
+        f'          image="{image}"\n'
+        + "          kind load docker-image \"$image\" --name \"$cluster\"\n"
+        + f"          kubectl set image deployment/{deployment_name} "
+        + f'{container_name}="$image" --namespace {namespace}\n'
+    )
+    update_step = (
+        "      - name: Use the built image\n"
+        "        run: |\n"
+        + context_setup
+        + image_commands
+    )
+    lines.insert(step_start, update_step)
+    if needs_build:
+        bounds = _job_bounds(lines, "deploy")
+        if bounds is not None:
+            deploy_index, job_end = bounds
+            load_line = next(
+                (
+                    index
+                    for index in range(deploy_index + 1, job_end)
+                    if "kind load docker-image" in lines[index]
+                ),
+                None,
+            )
+            build_anchor = load_line if load_line is not None else step_start
+            build_step_start = next(
+                (
+                    index
+                    for index in range(build_anchor, deploy_index, -1)
+                    if lines[index].startswith("      - ")
+                ),
+                None,
+            )
+            if build_step_start is not None:
+                build_step = (
+                    "      - name: Build application Docker image\n"
+                    "        run: |\n"
+                    f'          image="{image}"\n'
+                    '          docker build --tag "$image" .\n'
+                )
+                lines.insert(build_step_start, build_step)
+    return "".join(lines)
+
+
+def _enforce_deploy_push_guard(workflow: str) -> str:
+    lines = workflow.splitlines(keepends=True)
+    bounds = _job_bounds(lines, "deploy")
+    if bounds is None:
+        return workflow
+    deploy_index, job_end = bounds
+    condition_index = next(
+        (
+            index
+            for index in range(deploy_index + 1, job_end)
+            if re.match(r"^ {4}if:[ \t]*", lines[index])
+        ),
+        None,
+    )
+    guard = "    if: github.event_name == 'push' && github.ref == 'refs/heads/main'\n"
+    if condition_index is None:
+        lines.insert(deploy_index + 1, guard)
+    else:
+        condition_end = condition_index + 1
+        while condition_end < job_end and (
+            not lines[condition_end].strip() or lines[condition_end].startswith("     ")
+        ):
+            condition_end += 1
+        lines[condition_index:condition_end] = [guard]
+    return "".join(lines)
 
 
 def generate_project(requirements: str, model: str | None = None) -> dict[str, str]:
@@ -327,4 +1165,56 @@ def generate_project(requirements: str, model: str | None = None) -> dict[str, s
         response_data = json.loads(content)
     except (KeyError, IndexError, TypeError, json.JSONDecodeError) as error:
         raise AgentError("OpenAI response did not contain the expected JSON file map.") from error
-    return validate_files(response_data.get("files"))
+    raw_files = response_data.get("files")
+    workflow_path = ".github/workflows/deploy.yml"
+    service_path = "k8s/service.yaml"
+    if (
+        isinstance(raw_files, dict)
+        and isinstance(raw_files.get(workflow_path), str)
+        and isinstance(raw_files.get(service_path), str)
+    ):
+        workflow = _enforce_workflow_job_names(raw_files[workflow_path])
+        project_files = {
+            path: content
+            for path, content in raw_files.items()
+            if isinstance(path, str) and isinstance(content, str)
+        }
+        workflow = _enforce_test_job_command(workflow, project_files)
+        workflow = _enforce_deploy_needs_test(workflow)
+        workflow = _enforce_local_kubernetes_runner(workflow)
+        workflow = _enforce_deploy_push_guard(workflow)
+        workflow = _enforce_namespace_apply_order(workflow)
+        service_name = _manifest_field(raw_files[service_path], "Service", "name")
+        namespace = _manifest_field(raw_files[service_path], "Service", "namespace")
+        if service_name is not None and namespace is not None:
+            workflow = _enforce_nodeport_availability_check(workflow, service_name, namespace)
+        deployment_path = "k8s/deployment.yaml"
+        if isinstance(raw_files.get(deployment_path), str):
+            deployment_name = _manifest_field(
+                raw_files[deployment_path],
+                "Deployment",
+                "name",
+            )
+            deployment_namespace = _manifest_field(
+                raw_files[deployment_path],
+                "Deployment",
+                "namespace",
+            )
+            if deployment_name is not None and deployment_namespace is not None:
+                workflow = _enforce_deploy_image_update(
+                    workflow,
+                    raw_files[deployment_path],
+                    deployment_name,
+                    deployment_namespace,
+                )
+                workflow = _enforce_deployment_namespace_flags(
+                    workflow,
+                    deployment_namespace,
+                )
+        workflow = _enforce_noninteractive_docker_access(workflow)
+        workflow = _enforce_nodeport_summary(workflow)
+        raw_files = {
+            **raw_files,
+            workflow_path: workflow,
+        }
+    return validate_files(raw_files)

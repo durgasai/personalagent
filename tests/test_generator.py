@@ -185,6 +185,16 @@ class ValidateFilesTests(unittest.TestCase):
         with self.assertRaisesRegex(AgentError, "use its built image"):
             validate_files(files)
 
+    def test_requires_image_update_and_rollout_to_use_the_dedicated_namespace(self):
+        files = valid_files()
+        workflow = files[".github/workflows/deploy.yml"].replace(
+            " --namespace sample\n",
+            "\n",
+        )
+        files[".github/workflows/deploy.yml"] = workflow
+        with self.assertRaisesRegex(AgentError, "dedicated namespace"):
+            validate_files(files)
+
     def test_requires_noninteractive_docker_configuration(self):
         files = valid_files()
         workflow = files[".github/workflows/deploy.yml"].replace(
@@ -219,6 +229,323 @@ class ValidateFilesTests(unittest.TestCase):
         self.assertIsInstance(context, ssl.SSLContext)
         self.assertEqual(context.verify_mode, ssl.CERT_REQUIRED)
         self.assertTrue(context.check_hostname)
+
+    @patch("personalagent.generator.urllib.request.urlopen")
+    def test_generation_normalizes_the_deploy_job_guard(self, mock_urlopen):
+        files = valid_files()
+        workflow_path = ".github/workflows/deploy.yml"
+        files[workflow_path] = files[workflow_path].replace(
+            "    if: github.event_name == 'push' && github.ref == 'refs/heads/main'\n",
+            "    if: >-\n      github.ref == 'refs/heads/main'\n",
+        )
+        response_data = {"choices": [{"message": {"content": json.dumps({"files": files})}}]}
+        mock_response = mock_urlopen.return_value.__enter__.return_value
+        mock_response.read.return_value = json.dumps(response_data).encode("utf-8")
+
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "test-key"}, clear=False):
+            generated = generate_project("A test app")
+
+        self.assertIn(
+            "    if: github.event_name == 'push' && github.ref == 'refs/heads/main'",
+            generated[workflow_path],
+        )
+
+    @patch("personalagent.generator.urllib.request.urlopen")
+    def test_generation_targets_the_local_kubernetes_runner(self, mock_urlopen):
+        files = valid_files()
+        workflow_path = ".github/workflows/deploy.yml"
+        files[workflow_path] = files[workflow_path].replace(
+            "    runs-on: [self-hosted, local-k8s]\n",
+            "    runs-on:\n"
+            "      group: local\n"
+            "      labels: [self-hosted]\n",
+        ).replace(
+            "  deploy:\n",
+            "  deploy: # deploy on the local runner\n",
+        )
+
+        response_data = {"choices": [{"message": {"content": json.dumps({"files": files})}}]}
+        mock_response = mock_urlopen.return_value.__enter__.return_value
+        mock_response.read.return_value = json.dumps(response_data).encode("utf-8")
+
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "test-key"}, clear=False):
+            generated = generate_project("A test app")
+
+        workflow = generated[workflow_path]
+        self.assertIn("    runs-on: [self-hosted, local-k8s]", workflow)
+        self.assertNotIn("group: local", workflow)
+
+    @patch("personalagent.generator.urllib.request.urlopen")
+    def test_generation_normalizes_test_job_aliases(self, mock_urlopen):
+        files = valid_files()
+        workflow_path = ".github/workflows/deploy.yml"
+        files[workflow_path] = files[workflow_path].replace(
+            "  test:\n",
+            "  tests: # unit tests\n",
+        ).replace(
+            "    needs: test\n",
+            "    needs: tests\n",
+        )
+
+        response_data = {"choices": [{"message": {"content": json.dumps({"files": files})}}]}
+        mock_response = mock_urlopen.return_value.__enter__.return_value
+        mock_response.read.return_value = json.dumps(response_data).encode("utf-8")
+
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "test-key"}, clear=False):
+            generated = generate_project("A test app")
+
+        workflow = generated[workflow_path]
+        self.assertIn("  test: # unit tests", workflow)
+        self.assertIn("    needs: test", workflow)
+
+    @patch("personalagent.generator.urllib.request.urlopen")
+    def test_generation_adds_a_test_command_from_python_tests(self, mock_urlopen):
+        files = valid_files()
+        workflow_path = ".github/workflows/deploy.yml"
+        files[workflow_path] = files[workflow_path].replace(
+            "      - run: pytest\n",
+            "",
+        )
+        files["tests/test_sample.py"] = (
+            "import unittest\n\n"
+            "class SampleTests(unittest.TestCase):\n"
+            "    def test_example(self):\n"
+            "        self.assertTrue(True)\n"
+        )
+
+        response_data = {"choices": [{"message": {"content": json.dumps({"files": files})}}]}
+        mock_response = mock_urlopen.return_value.__enter__.return_value
+        mock_response.read.return_value = json.dumps(response_data).encode("utf-8")
+
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "test-key"}, clear=False):
+            generated = generate_project("A test app")
+
+        workflow = generated[workflow_path]
+        self.assertIn("name: Run project tests", workflow)
+        self.assertIn("run: python -m unittest discover", workflow)
+
+    @patch("personalagent.generator.urllib.request.urlopen")
+    def test_generation_infers_javascript_test_runner(self, mock_urlopen):
+        files = valid_files()
+        workflow_path = ".github/workflows/deploy.yml"
+        files[workflow_path] = files[workflow_path].replace(
+            "      - run: pytest\n",
+            "",
+        )
+        files["package.json"] = json.dumps({"devDependencies": {"vitest": "^1.0.0"}})
+        files["tests/task-tracker.test.js"] = (
+            'import { test, expect } from "vitest";\n'
+            'test("example", () => expect(true).toBe(true));\n'
+        )
+
+        response_data = {"choices": [{"message": {"content": json.dumps({"files": files})}}]}
+        mock_response = mock_urlopen.return_value.__enter__.return_value
+        mock_response.read.return_value = json.dumps(response_data).encode("utf-8")
+
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "test-key"}, clear=False):
+            generated = generate_project("A test app")
+
+        self.assertIn(
+            "run: npx vitest run",
+            generated[workflow_path],
+        )
+
+    @patch("personalagent.generator.urllib.request.urlopen")
+    def test_generation_inserts_a_nodeport_availability_check(self, mock_urlopen):
+        files = valid_files()
+        workflow_path = ".github/workflows/deploy.yml"
+        workflow = files[workflow_path].replace(
+            "  deploy:\n",
+            "  deploy: # local Kubernetes deploy\n",
+        )
+        check_step = workflow.index("      - run: |\n")
+        service_apply_step = workflow.index(
+            "      - run: kubectl apply -f k8s/deployment.yaml",
+            check_step,
+        )
+        files[workflow_path] = workflow[:check_step] + workflow[service_apply_step:]
+
+        response_data = {"choices": [{"message": {"content": json.dumps({"files": files})}}]}
+        mock_response = mock_urlopen.return_value.__enter__.return_value
+        mock_response.read.return_value = json.dumps(response_data).encode("utf-8")
+
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "test-key"}, clear=False):
+            generated = generate_project("A test app")
+
+        deploy_workflow = generated[workflow_path]
+        check_index = deploy_workflow.index("kubectl get services --all-namespaces")
+        service_apply_index = deploy_workflow.index("k8s/service.yaml")
+        self.assertLess(check_index, service_apply_index)
+        self.assertIn('own_service="sample/sample"', deploy_workflow)
+        self.assertIn('$1 != own_service', deploy_workflow)
+        self.assertIn("NodePort 30080 is already assigned", deploy_workflow)
+
+    @patch("personalagent.generator.urllib.request.urlopen")
+    def test_generation_publishes_the_nodeport_url_after_rollout(self, mock_urlopen):
+        files = valid_files()
+        workflow_path = ".github/workflows/deploy.yml"
+        workflow = files[workflow_path].replace(
+            "      - run: host_port=\"$(docker port \"$cluster-control-plane\" 30080/tcp | awk -F: 'END {print $NF}')\"\n",
+            "",
+        ).replace(
+            "      - run: echo \"http://localhost:${host_port}\" >> \"$GITHUB_STEP_SUMMARY\"\n",
+            "",
+        )
+        files[workflow_path] = workflow
+
+        response_data = {"choices": [{"message": {"content": json.dumps({"files": files})}}]}
+        mock_response = mock_urlopen.return_value.__enter__.return_value
+        mock_response.read.return_value = json.dumps(response_data).encode("utf-8")
+
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "test-key"}, clear=False):
+            generated = generate_project("A test app")
+
+        workflow = generated[workflow_path]
+        rollout_index = workflow.index("kubectl rollout status")
+        summary_index = workflow.index("GITHUB_STEP_SUMMARY")
+        self.assertLess(rollout_index, summary_index)
+        self.assertIn("docker port", workflow[rollout_index:])
+        self.assertIn("No host-port mapping found for NodePort 30080", workflow)
+        self.assertIn("http://localhost:%s", workflow)
+
+    @patch("personalagent.generator.urllib.request.urlopen")
+    def test_generation_moves_namespace_apply_before_application_manifests(self, mock_urlopen):
+        files = valid_files()
+        workflow_path = ".github/workflows/deploy.yml"
+        workflow = files[workflow_path].replace(
+            "      - run: kubectl apply -f k8s/namespace.yaml\n",
+            "",
+        )
+        workflow = workflow.replace(
+            "      - run: kubectl apply -f k8s/deployment.yaml -f k8s/service.yaml\n",
+            "      - run: kubectl apply -f k8s/deployment.yaml -f k8s/service.yaml\n"
+            "      - run: kubectl apply -f k8s/namespace.yaml\n",
+        )
+        files[workflow_path] = workflow
+
+        response_data = {"choices": [{"message": {"content": json.dumps({"files": files})}}]}
+        mock_response = mock_urlopen.return_value.__enter__.return_value
+        mock_response.read.return_value = json.dumps(response_data).encode("utf-8")
+
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "test-key"}, clear=False):
+            generated = generate_project("A test app")
+
+        deploy_workflow = generated[workflow_path]
+        namespace_apply = deploy_workflow.index("kubectl apply -f k8s/namespace.yaml")
+        deployment_apply = deploy_workflow.index("kubectl apply -f k8s/deployment.yaml")
+        service_apply = deploy_workflow.index("k8s/service.yaml")
+        self.assertLess(namespace_apply, deployment_apply)
+        self.assertLess(namespace_apply, service_apply)
+
+    @patch("personalagent.generator.urllib.request.urlopen")
+    def test_generation_updates_deployment_to_the_built_image(self, mock_urlopen):
+        files = valid_files()
+        workflow_path = ".github/workflows/deploy.yml"
+        files[workflow_path] = files[workflow_path].replace(
+            "      - run: kubectl set image deployment/sample app=sample:${GITHUB_SHA} --namespace sample\n",
+            "",
+        )
+
+        response_data = {"choices": [{"message": {"content": json.dumps({"files": files})}}]}
+        mock_response = mock_urlopen.return_value.__enter__.return_value
+        mock_response.read.return_value = json.dumps(response_data).encode("utf-8")
+
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "test-key"}, clear=False):
+            generated = generate_project("A test app")
+
+        workflow = generated[workflow_path]
+        self.assertIn('image="sample:${GITHUB_SHA}"', workflow)
+        self.assertIn('kind load docker-image "$image" --name "$cluster"', workflow)
+        self.assertIn(
+            'kubectl set image deployment/sample app="$image" --namespace sample',
+            workflow,
+        )
+        self.assertLess(
+            workflow.index("kubectl set image deployment/sample"),
+            workflow.index("kubectl rollout status"),
+        )
+
+    @patch("personalagent.generator.urllib.request.urlopen")
+    def test_generation_builds_an_image_for_buildx_workflows(self, mock_urlopen):
+        files = valid_files()
+        workflow_path = ".github/workflows/deploy.yml"
+        files[workflow_path] = files[workflow_path].replace(
+            "docker build -t sample:${GITHUB_SHA} .",
+            "docker buildx build -t sample:${GITHUB_SHA} .",
+        )
+
+        response_data = {"choices": [{"message": {"content": json.dumps({"files": files})}}]}
+        mock_response = mock_urlopen.return_value.__enter__.return_value
+        mock_response.read.return_value = json.dumps(response_data).encode("utf-8")
+
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "test-key"}, clear=False):
+            generated = generate_project("A test app")
+
+        workflow = generated[workflow_path]
+        build_index = workflow.index('docker build --tag "$image" .')
+        load_index = workflow.index("kind load docker-image sample:${GITHUB_SHA}")
+        self.assertLess(build_index, load_index)
+        self.assertIn("docker buildx build -t sample:${GITHUB_SHA} .", workflow)
+
+    @patch("personalagent.generator.urllib.request.urlopen")
+    def test_generation_configures_noninteractive_docker_access(self, mock_urlopen):
+        files = valid_files()
+        workflow_path = ".github/workflows/deploy.yml"
+        workflow = files[workflow_path].replace(
+            "      - run: docker build -t sample:${GITHUB_SHA} .\n",
+            "      - run: >\n"
+            "          docker\n"
+            "          build -t sample:${GITHUB_SHA} .\n",
+        ).replace(
+            "  deploy:\n",
+            "  deploy: # generated deployment job\n",
+        )
+        for line in (
+            '      - run: docker context inspect "$docker_context"\n',
+            '      - run: echo "DOCKER_HOST=$docker_host" >> "$GITHUB_ENV"\n',
+            '      - run: echo "DOCKER_CONFIG=$RUNNER_TEMP/docker-config" >> "$GITHUB_ENV"\n',
+        ):
+            workflow = workflow.replace(line, "")
+        files[workflow_path] = workflow
+
+        response_data = {"choices": [{"message": {"content": json.dumps({"files": files})}}]}
+        mock_response = mock_urlopen.return_value.__enter__.return_value
+        mock_response.read.return_value = json.dumps(response_data).encode("utf-8")
+
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "test-key"}, clear=False):
+            generated = generate_project("A test app")
+
+        workflow = generated[workflow_path]
+        setup_index = workflow.index("Configure noninteractive Docker access")
+        build_index = workflow.index("build -t sample")
+        self.assertLess(setup_index, build_index)
+        self.assertIn("docker context inspect \"$docker_context\"", workflow)
+        self.assertIn("DOCKER_HOST=%s", workflow)
+        self.assertIn("DOCKER_CONFIG=%s", workflow)
+        self.assertIn('mktemp -d "$RUNNER_TEMP/docker-config.XXXXXX"', workflow)
+
+    @patch("personalagent.generator.urllib.request.urlopen")
+    def test_generation_adds_the_namespace_to_image_and_rollout_commands(self, mock_urlopen):
+        files = valid_files()
+        workflow_path = ".github/workflows/deploy.yml"
+        files[workflow_path] = files[workflow_path].replace(" --namespace sample\n", "\n")
+
+        response_data = {"choices": [{"message": {"content": json.dumps({"files": files})}}]}
+        mock_response = mock_urlopen.return_value.__enter__.return_value
+        mock_response.read.return_value = json.dumps(response_data).encode("utf-8")
+
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "test-key"}, clear=False):
+            generated = generate_project("A test app")
+
+        workflow = generated[workflow_path]
+        self.assertIn(
+            "kubectl set image deployment/sample app=sample:${GITHUB_SHA} --namespace sample",
+            workflow,
+        )
+        self.assertIn(
+            "kubectl rollout status deployment/sample --namespace sample",
+            workflow,
+        )
 
 
 if __name__ == "__main__":
