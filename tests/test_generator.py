@@ -325,6 +325,38 @@ class ValidateFilesTests(unittest.TestCase):
         self.assertIn("run: python -m unittest discover", workflow)
 
     @patch("personalagent.generator.urllib.request.urlopen")
+    def test_generation_creates_a_test_job_when_missing(self, mock_urlopen):
+        files = valid_files()
+        workflow_path = ".github/workflows/deploy.yml"
+        workflow = files[workflow_path]
+        deploy_start = workflow.index("  deploy:")
+        files[workflow_path] = "jobs:\n" + workflow[deploy_start:].replace(
+            "  deploy:\n",
+            '  "deploy":\n',
+            1,
+        )
+        files["tests/test_sample.py"] = (
+            "import unittest\n\n"
+            "class TestSample(unittest.TestCase):\n"
+            "    def test_example(self):\n"
+            "        self.assertTrue(True)\n"
+        )
+
+        response_data = {"choices": [{"message": {"content": json.dumps({"files": files})}}]}
+        mock_response = mock_urlopen.return_value.__enter__.return_value
+        mock_response.read.return_value = json.dumps(response_data).encode("utf-8")
+
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "test-key"}, clear=False):
+            generated = generate_project("A test app")
+
+        workflow = generated[workflow_path]
+        self.assertIn("  test:\n", workflow)
+        self.assertIn("  deploy:\n", workflow)
+        self.assertIn("actions/checkout@v4", workflow)
+        self.assertIn("python -m unittest discover", workflow)
+        self.assertIn("    needs: test", workflow)
+
+    @patch("personalagent.generator.urllib.request.urlopen")
     def test_generation_infers_javascript_test_runner(self, mock_urlopen):
         files = valid_files()
         workflow_path = ".github/workflows/deploy.yml"

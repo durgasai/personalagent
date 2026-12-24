@@ -315,6 +315,11 @@ def _workflow_jobs(workflow: str) -> list[tuple[str, str]]:
 
 
 def _enforce_workflow_job_names(workflow: str) -> str:
+    workflow = re.sub(
+        r"""(?m)^  (["'])([A-Za-z0-9_-]+)\1:""",
+        r"  \2:",
+        workflow,
+    )
     jobs = _workflow_jobs(workflow)
     names = {name for name, _ in jobs}
     if "test" not in names:
@@ -442,6 +447,89 @@ def _infer_test_command(files: dict[str, str]) -> str | None:
             return "pytest"
         return "python -m unittest discover"
     return None
+
+
+def _enforce_test_job_exists(workflow: str, files: dict[str, str]) -> str:
+    if _job_block(workflow, "test") is not None:
+        return workflow
+    test_command = _infer_test_command(files)
+    if test_command is None:
+        match = TEST_COMMAND.search(workflow)
+        if match is None:
+            return workflow
+        test_command = match.group(0)
+
+    setup_steps = "      - uses: actions/checkout@v4\n"
+    if "package.json" in files:
+        setup_steps += (
+            "      - uses: actions/setup-node@v4\n"
+            "        with:\n"
+            "          node-version: 20\n"
+        )
+        setup_steps += (
+            "      - run: npm ci\n"
+            if "package-lock.json" in files
+            else "      - run: npm install\n"
+        )
+    elif any(path.endswith(".py") for path in files):
+        setup_steps += (
+            "      - uses: actions/setup-python@v5\n"
+            "        with:\n"
+            '          python-version: "3.x"\n'
+        )
+        if "requirements.txt" in files:
+            setup_steps += "      - run: python -m pip install -r requirements.txt\n"
+        elif "pyproject.toml" in files:
+            setup_steps += "      - run: python -m pip install -e .\n"
+        if test_command.startswith("pytest"):
+            setup_steps += "      - run: python -m pip install pytest\n"
+    elif "go.mod" in files:
+        setup_steps += (
+            "      - uses: actions/setup-go@v5\n"
+            "        with:\n"
+            "          go-version-file: go.mod\n"
+        )
+
+    test_job = (
+        "  test:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    steps:\n"
+        + setup_steps
+        + f"      - name: Run project tests\n        run: {test_command}\n"
+    )
+    lines = workflow.splitlines(keepends=True)
+    jobs_index = next(
+        (
+            index
+            for index, line in enumerate(lines)
+            if re.fullmatch(r"jobs:[ \t]*(?:#.*)?\r?", line.rstrip("\n"))
+        ),
+        None,
+    )
+    if jobs_index is None:
+        return workflow
+    deploy_index = next(
+        (
+            index
+            for index in range(jobs_index + 1, len(lines))
+            if re.fullmatch(r"  deploy:[ \t]*(?:#.*)?\r?", lines[index].rstrip("\r\n"))
+        ),
+        None,
+    )
+    if deploy_index is not None:
+        insert_index = deploy_index
+    else:
+        jobs_end = next(
+            (
+                index
+                for index in range(jobs_index + 1, len(lines))
+                if lines[index].strip() and not lines[index][0].isspace()
+            ),
+            len(lines),
+        )
+        insert_index = jobs_end
+    lines.insert(insert_index, test_job)
+    return "".join(lines)
 
 
 def _enforce_test_job_command(workflow: str, files: dict[str, str]) -> str:
@@ -1340,6 +1428,7 @@ def generate_project(requirements: str, model: str | None = None) -> dict[str, s
             for path, content in raw_files.items()
             if isinstance(path, str) and isinstance(content, str)
         }
+        workflow = _enforce_test_job_exists(workflow, project_files)
         workflow = _enforce_test_job_command(workflow, project_files)
         workflow = _enforce_deploy_needs_test(workflow)
         workflow = _enforce_local_kubernetes_runner(workflow)
