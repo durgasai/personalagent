@@ -395,7 +395,13 @@ class ValidateFilesTests(unittest.TestCase):
             "      - run: kubectl apply -f k8s/deployment.yaml",
             check_step,
         )
-        files[workflow_path] = workflow[:check_step] + workflow[service_apply_step:]
+        workflow = workflow[:check_step] + workflow[service_apply_step:]
+        deploy_start = workflow.index("  deploy:")
+        workflow = workflow[:deploy_start] + "".join(
+            "  " + line if line.startswith("      ") else line
+            for line in workflow[deploy_start:].splitlines(keepends=True)
+        )
+        files[workflow_path] = workflow
 
         response_data = {"choices": [{"message": {"content": json.dumps({"files": files})}}]}
         mock_response = mock_urlopen.return_value.__enter__.return_value
@@ -411,6 +417,7 @@ class ValidateFilesTests(unittest.TestCase):
         self.assertIn('own_service="sample/sample"', deploy_workflow)
         self.assertIn('$1 != own_service', deploy_workflow)
         self.assertIn("NodePort 30080 is already assigned", deploy_workflow)
+        self.assertIn("        - name: Check NodePort availability", deploy_workflow)
 
     @patch("personalagent.generator.urllib.request.urlopen")
     def test_generation_publishes_the_nodeport_url_after_rollout(self, mock_urlopen):

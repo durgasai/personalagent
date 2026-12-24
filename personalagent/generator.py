@@ -969,11 +969,35 @@ def _enforce_nodeport_availability_check(
     )
     if service_apply_line is None:
         return workflow
+    steps_index = next(
+        (
+            index
+            for index in range(deploy_index + 1, service_apply_line)
+            if re.match(r"^ +steps:", lines[index])
+        ),
+        None,
+    )
+    step_indent = 6
+    if steps_index is not None:
+        steps_indent = len(lines[steps_index]) - len(lines[steps_index].lstrip(" "))
+        first_step = next(
+            (
+                index
+                for index in range(steps_index + 1, service_apply_line + 1)
+                if (
+                    match := re.match(r"^( +)-\s+", lines[index])
+                )
+                and len(match.group(1)) > steps_indent
+            ),
+            None,
+        )
+        if first_step is not None:
+            step_indent = len(lines[first_step]) - len(lines[first_step].lstrip(" "))
     step_start = next(
         (
             index
             for index in range(service_apply_line, deploy_index, -1)
-            if lines[index].startswith("      - ")
+            if lines[index].startswith(" " * step_indent + "- ")
         ),
         None,
     )
@@ -981,15 +1005,17 @@ def _enforce_nodeport_availability_check(
         return workflow
 
     own_service = f"{namespace}/{service_name}"
+    step_prefix = " " * step_indent
+    child_prefix = " " * (step_indent + 2)
     preflight = (
-        "      - name: Check NodePort availability\n"
-        "        run: |\n"
-        f'          own_service="{own_service}"\n'
-        "          services=\"$(kubectl get services --all-namespaces -o jsonpath='{range .items[*]}{.metadata.namespace}{\"/\"}{.metadata.name}{\" \"}{range .spec.ports[*]}{.nodePort}{\" \"}{end}{\"\\n\"}{end}')\"\n"
-        "          if printf '%s\\n' \"$services\" | awk -v own_service=\"$own_service\" '$1 != own_service { for (i=2; i<=NF; i++) if ($i == \"30080\") found=1 } END { exit !found }'; then\n"
-        "            echo 'NodePort 30080 is already assigned' >&2\n"
-        "            exit 1\n"
-        "          fi\n"
+        f"{step_prefix}- name: Check NodePort availability\n"
+        f"{child_prefix}run: |\n"
+        f'{child_prefix}  own_service="{own_service}"\n'
+        f"{child_prefix}  services=\"$(kubectl get services --all-namespaces -o jsonpath='{{range .items[*]}}{{.metadata.namespace}}{{\"/\"}}{{.metadata.name}}{{\" \"}}{{range .spec.ports[*]}}{{.nodePort}}{{\" \"}}{{end}}{{\"\\n\"}}{{end}}')\"\n"
+        f"""{child_prefix}  if printf '%s\\n' "$services" | awk -v own_service="$own_service" '$1 != own_service {{ for (i=2; i<=NF; i++) if ($i == "30080") found=1 }} END {{ exit !found }}'; then\n"""
+        f"{child_prefix}    echo 'NodePort 30080 is already assigned' >&2\n"
+        f"{child_prefix}    exit 1\n"
+        f"{child_prefix}  fi\n"
     )
     lines.insert(step_start, preflight)
     return "".join(lines)
