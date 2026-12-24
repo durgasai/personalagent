@@ -793,6 +793,35 @@ firewall allow access.
     return readme + separator + access_instructions
 
 
+def _enforce_dockerfile_bind_address(dockerfile: str) -> str:
+    dockerfile = re.sub(
+        r"""(?i)(--host|--bind)(?:["']?\s*,\s*["']?|[=\s]+["']?)(localhost|127\.0\.0\.1)""",
+        lambda match: match.group(0)[:-len(match.group(2))] + "0.0.0.0",
+        dockerfile,
+    )
+    dockerfile = re.sub(
+        r"(?i)(-b\s+)(localhost|127\.0\.0\.1)(?=[:\s,\"']|$)",
+        r"\g<1>0.0.0.0",
+        dockerfile,
+    )
+    if "0.0.0.0" in dockerfile:
+        return dockerfile
+
+    lines = dockerfile.splitlines(keepends=True)
+    insertion_index = next(
+        (
+            index
+            for index, line in enumerate(lines)
+            if re.match(r"^(?:CMD|ENTRYPOINT)\b", line)
+        ),
+        len(lines),
+    )
+    if insertion_index == len(lines) and lines and not lines[-1].endswith(("\n", "\r")):
+        lines[-1] += "\n"
+    lines.insert(insertion_index, "ENV HOST=0.0.0.0\n")
+    return "".join(lines)
+
+
 def _command_uses_namespace(deploy_job: str, command: str, namespace: str) -> bool:
     namespace_flag = re.compile(
         r"(?:--namespace|-n)(?:[ \t]+|=)(?:\"([^\"]+)\"|'([^']+)'|([^\s\\]+))"
@@ -1504,5 +1533,11 @@ def generate_project(requirements: str, model: str | None = None) -> dict[str, s
             raw_files = {
                 **raw_files,
                 "README.md": _enforce_readme_nodeport_access(readme),
+            }
+        dockerfile = raw_files.get("Dockerfile")
+        if isinstance(dockerfile, str):
+            raw_files = {
+                **raw_files,
+                "Dockerfile": _enforce_dockerfile_bind_address(dockerfile),
             }
     return validate_files(raw_files)

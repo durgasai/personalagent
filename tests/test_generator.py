@@ -466,6 +466,41 @@ class ValidateFilesTests(unittest.TestCase):
         self.assertIn("GitHub Actions run summary", readme)
 
     @patch("personalagent.generator.urllib.request.urlopen")
+    def test_generation_sets_docker_host_when_missing(self, mock_urlopen):
+        files = valid_files()
+        files["Dockerfile"] = "FROM python:3.11-slim\nCMD python app.py\n"
+
+        response_data = {"choices": [{"message": {"content": json.dumps({"files": files})}}]}
+        mock_response = mock_urlopen.return_value.__enter__.return_value
+        mock_response.read.return_value = json.dumps(response_data).encode("utf-8")
+
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "test-key"}, clear=False):
+            generated = generate_project("A test app")
+
+        dockerfile = generated["Dockerfile"]
+        self.assertIn("ENV HOST=0.0.0.0", dockerfile)
+        self.assertLess(dockerfile.index("ENV HOST=0.0.0.0"), dockerfile.index("CMD python app.py"))
+
+    @patch("personalagent.generator.urllib.request.urlopen")
+    def test_generation_replaces_loopback_docker_bind(self, mock_urlopen):
+        files = valid_files()
+        files["Dockerfile"] = (
+            "FROM python:3.11-slim\n"
+            "CMD [\"uvicorn\", \"app:app\", \"--host\", \"127.0.0.1\"]\n"
+        )
+
+        response_data = {"choices": [{"message": {"content": json.dumps({"files": files})}}]}
+        mock_response = mock_urlopen.return_value.__enter__.return_value
+        mock_response.read.return_value = json.dumps(response_data).encode("utf-8")
+
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "test-key"}, clear=False):
+            generated = generate_project("A test app")
+
+        dockerfile = generated["Dockerfile"]
+        self.assertIn('"--host", "0.0.0.0"', dockerfile)
+        self.assertNotIn("127.0.0.1", dockerfile)
+
+    @patch("personalagent.generator.urllib.request.urlopen")
     def test_generation_moves_namespace_apply_before_application_manifests(self, mock_urlopen):
         files = valid_files()
         workflow_path = ".github/workflows/deploy.yml"
