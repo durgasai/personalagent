@@ -51,8 +51,11 @@ For task or todo trackers, implement stable task IDs, GET/POST/PUT/DELETE
 endpoints, including GET by task ID with a 404 for missing IDs. Keep the API
 paths, data fields, and status codes consistent across the app, tests, browser
 UI, and README curl examples. Tests must verify fetching an updated task by ID
-and fetching a deleted task returns 404. Make the browser UI interactive: add
-tasks, edit them, mark them complete, and delete them through the API.
+and fetching a deleted task returns 404. Keep tests independent by resetting
+in-memory state between tests or using unique fixtures, and use the ID returned
+by each POST instead of assuming an ID such as 1. Make the browser UI
+interactive: add tasks, edit them, mark them complete, and delete them through
+the API.
 For Python projects, use Python 3.11 and actions/setup-python@v5 in GitHub
 Actions. When using Flask, pin Flask 3.1.2 for compatibility with current
 Werkzeug releases.
