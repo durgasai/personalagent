@@ -426,6 +426,28 @@ class ValidateFilesTests(unittest.TestCase):
         self.assertNotIn("name: Get the host port", workflow)
 
     @patch("personalagent.generator.urllib.request.urlopen")
+    def test_generation_removes_duplicate_url_step_with_unrecognized_name(self, mock_urlopen):
+        files = valid_files()
+        workflow_path = ".github/workflows/deploy.yml"
+        files[workflow_path] += (
+            "      - name: Writing summary\n"
+            "        run: |\n"
+            "          host_port=$(docker port task-tracker 5000 | cut -d ':' -f 2)\n"
+            '          echo "http://localhost:${host_port}" >> "$GITHUB_STEP_SUMMARY"\n'
+        )
+        response_data = {"choices": [{"message": {"content": json.dumps({"files": files})}}]}
+        mock_response = mock_urlopen.return_value.__enter__.return_value
+        mock_response.read.return_value = json.dumps(response_data).encode("utf-8")
+
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "test-key"}, clear=False):
+            generated = generate_project("A Python app")
+
+        workflow = generated[workflow_path]
+        self.assertIn('docker port "$cluster-control-plane" 30080/tcp', workflow)
+        self.assertNotIn("name: Writing summary", workflow)
+        self.assertNotIn("docker port task-tracker 5000", workflow)
+
+    @patch("personalagent.generator.urllib.request.urlopen")
     def test_generation_restores_summary_after_removing_obsolete_host_port_step(self, mock_urlopen):
         files = valid_files()
         workflow_path = ".github/workflows/deploy.yml"

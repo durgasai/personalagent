@@ -1238,24 +1238,25 @@ def _remove_duplicate_host_port_step(workflow: str) -> str:
     step_starts = [
         index
         for index in range(deploy_index + 1, job_end)
-        if re.match(
-            r"^ {6}- name: Get (?:the )?host port[ \t]*(?:#.*)?(?:\r?\n)?$",
-            lines[index],
-        )
+        if lines[index].startswith("      - ")
     ]
-    for start in reversed(step_starts):
-        end = next(
-            (
-                index
-                for index in range(start + 1, job_end)
-                if lines[index].startswith("      - ")
-                or (
-                    lines[index].strip()
-                    and len(lines[index]) - len(lines[index].lstrip(" ")) <= 4
-                )
-            ),
-            job_end,
+    redundant_steps: list[tuple[int, int]] = []
+    for position, start in enumerate(step_starts):
+        end = step_starts[position + 1] if position + 1 < len(step_starts) else job_end
+        step = "".join(lines[start:end])
+        is_named_host_port_step = re.match(
+            r"^ {6}- name: Get (?:the )?host port\b",
+            lines[start],
+        ) is not None
+        is_duplicate_url_step = (
+            "docker port" in step
+            and "30080/tcp" not in step
+            and "GITHUB_STEP_SUMMARY" in step
+            and "localhost" in step
         )
+        if is_named_host_port_step or is_duplicate_url_step:
+            redundant_steps.append((start, end))
+    for start, end in reversed(redundant_steps):
         del lines[start:end]
     return "".join(lines)
 
