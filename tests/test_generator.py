@@ -403,6 +403,31 @@ class ValidateFilesTests(unittest.TestCase):
         self.assertNotIn("name: Get host port", workflow)
 
     @patch("personalagent.generator.urllib.request.urlopen")
+    def test_generation_restores_summary_after_removing_obsolete_host_port_step(self, mock_urlopen):
+        files = valid_files()
+        workflow_path = ".github/workflows/deploy.yml"
+        workflow = files[workflow_path].replace(
+            '      - run: host_port="$(docker port "$cluster-control-plane" 30080/tcp | awk -F: \'END {print $NF}\')"\n'
+            '      - run: echo "http://localhost:${host_port}" >> "$GITHUB_STEP_SUMMARY"\n',
+            "      - name: Get host port\n"
+            "        run: |\n"
+            '          host_port="$(docker port "$cluster-control-plane" 30080/tcp | awk -F: \'END {print $NF}\')"\n'
+            '          echo "http://localhost:${host_port}" >> "$GITHUB_STEP_SUMMARY"\n',
+        )
+        files[workflow_path] = workflow
+        response_data = {"choices": [{"message": {"content": json.dumps({"files": files})}}]}
+        mock_response = mock_urlopen.return_value.__enter__.return_value
+        mock_response.read.return_value = json.dumps(response_data).encode("utf-8")
+
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "test-key"}, clear=False):
+            generated = generate_project("A Python app")
+
+        workflow = generated[workflow_path]
+        self.assertNotIn("name: Get host port", workflow)
+        self.assertIn("name: Summarize local NodePort URL", workflow)
+        self.assertIn("GITHUB_STEP_SUMMARY", workflow)
+
+    @patch("personalagent.generator.urllib.request.urlopen")
     def test_generation_adds_a_test_command_from_python_tests(self, mock_urlopen):
         files = valid_files()
         workflow_path = ".github/workflows/deploy.yml"

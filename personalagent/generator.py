@@ -1655,6 +1655,7 @@ def generate_project(requirements: str, model: str | None = None) -> dict[str, s
         workflow = _enforce_kind_load_cluster(workflow)
         workflow = _enforce_nodeport_summary(workflow)
         workflow = _remove_duplicate_host_port_step(workflow)
+        workflow = _enforce_nodeport_summary(workflow)
         raw_files = {
             **raw_files,
             **project_files,
