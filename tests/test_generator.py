@@ -409,7 +409,7 @@ class ValidateFilesTests(unittest.TestCase):
         files = valid_files()
         workflow_path = ".github/workflows/deploy.yml"
         files[workflow_path] += (
-            "      - name: Get host port\n"
+            "      - name: Get the host port\n"
             "        run: |\n"
             "          HOST_PORT=$(docker port task-tracker 5000 | cut -d ':' -f 2)\n"
             "          echo \"http://localhost:\")HOST_PORT\" > \"$GITHUB_STEP_SUMMARY\"\n"
@@ -423,7 +423,7 @@ class ValidateFilesTests(unittest.TestCase):
 
         workflow = generated[workflow_path]
         self.assertIn("GITHUB_STEP_SUMMARY", workflow)
-        self.assertNotIn("name: Get host port", workflow)
+        self.assertNotIn("name: Get the host port", workflow)
 
     @patch("personalagent.generator.urllib.request.urlopen")
     def test_generation_restores_summary_after_removing_obsolete_host_port_step(self, mock_urlopen):
@@ -570,6 +570,29 @@ class ValidateFilesTests(unittest.TestCase):
         self.assertIn('$1 != own_service', deploy_workflow)
         self.assertIn("NodePort 30080 is already assigned", deploy_workflow)
         self.assertIn("        - name: Check NodePort availability", deploy_workflow)
+
+    @patch("personalagent.generator.urllib.request.urlopen")
+    def test_generation_removes_nodeport_check_after_service_apply(self, mock_urlopen):
+        files = valid_files()
+        workflow_path = ".github/workflows/deploy.yml"
+        files[workflow_path] += (
+            "      - name: Check NodePort availability\n"
+            "        run: |\n"
+            "          if kubectl get services --all-namespaces | grep 30080; then\n"
+            "            echo 'NodePort 30080 is already assigned' >&2\n"
+            "            exit 1\n"
+            "          fi\n"
+        )
+        response_data = {"choices": [{"message": {"content": json.dumps({"files": files})}}]}
+        mock_response = mock_urlopen.return_value.__enter__.return_value
+        mock_response.read.return_value = json.dumps(response_data).encode("utf-8")
+
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "test-key"}, clear=False):
+            generated = generate_project("A Python app")
+
+        workflow = generated[workflow_path]
+        self.assertIn('own_service="${namespace}/${app_name}"', workflow)
+        self.assertNotIn("name: Check NodePort availability", workflow)
 
     @patch("personalagent.generator.urllib.request.urlopen")
     def test_generation_publishes_the_nodeport_url_after_rollout(self, mock_urlopen):

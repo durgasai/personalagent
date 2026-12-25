@@ -48,9 +48,11 @@ Include application source code, meaningful tests, a Dockerfile, README.md,
 k8s/namespace.yaml with a dedicated Namespace, k8s/deployment.yaml with a
 Deployment, k8s/service.yaml with a Service, and .github/workflows/deploy.yml.
 For task or todo trackers, implement stable task IDs, GET/POST/PUT/DELETE
-endpoints, a browser UI at "/", validation and tests for the API, and README
-curl examples for the supported operations. Make the browser UI interactive:
-add tasks, edit them, mark them complete, and delete them through the API.
+endpoints, including GET by task ID with a 404 for missing IDs. Keep the API
+paths, data fields, and status codes consistent across the app, tests, browser
+UI, and README curl examples. Tests must verify fetching an updated task by ID
+and fetching a deleted task returns 404. Make the browser UI interactive: add
+tasks, edit them, mark them complete, and delete them through the API.
 For Python projects, use Python 3.11 and actions/setup-python@v5 in GitHub
 Actions. When using Flask, pin Flask 3.1.2 for compatibility with current
 Werkzeug releases.
@@ -1111,6 +1113,55 @@ def _enforce_nodeport_availability_check(
     return "".join(lines)
 
 
+def _remove_post_apply_nodeport_checks(workflow: str) -> str:
+    lines = workflow.splitlines(keepends=True)
+    bounds = _job_bounds(lines, "deploy")
+    if bounds is None:
+        return workflow
+    deploy_index, job_end = bounds
+    service_apply_line = next(
+        (
+            index
+            for index in range(deploy_index + 1, job_end)
+            if "kubectl apply" in lines[index] and "k8s/service.yaml" in lines[index]
+        ),
+        None,
+    )
+    if service_apply_line is None:
+        return workflow
+    service_apply_step = next(
+        (
+            index
+            for index in range(service_apply_line, deploy_index, -1)
+            if lines[index].startswith("      - ")
+        ),
+        None,
+    )
+    if service_apply_step is None:
+        return workflow
+
+    duplicate_steps = [
+        index
+        for index in range(service_apply_step + 1, job_end)
+        if re.match(r"^ {6}- name: Check NodePort availability\b", lines[index])
+    ]
+    for start in reversed(duplicate_steps):
+        end = next(
+            (
+                index
+                for index in range(start + 1, job_end)
+                if lines[index].startswith("      - ")
+                or (
+                    lines[index].strip()
+                    and len(lines[index]) - len(lines[index].lstrip(" ")) <= 4
+                )
+            ),
+            job_end,
+        )
+        del lines[start:end]
+    return "".join(lines)
+
+
 def _enforce_nodeport_summary(workflow: str) -> str:
     deploy_job = _job_block(workflow, "deploy")
     if deploy_job is None or _has_nodeport_summary(deploy_job):
@@ -1187,7 +1238,10 @@ def _remove_duplicate_host_port_step(workflow: str) -> str:
     step_starts = [
         index
         for index in range(deploy_index + 1, job_end)
-        if re.match(r"^ {6}- name: Get host port[ \t]*(?:#.*)?(?:\r?\n)?$", lines[index])
+        if re.match(
+            r"^ {6}- name: Get (?:the )?host port[ \t]*(?:#.*)?(?:\r?\n)?$",
+            lines[index],
+        )
     ]
     for start in reversed(step_starts):
         end = next(
@@ -1632,6 +1686,7 @@ def generate_project(requirements: str, model: str | None = None) -> dict[str, s
         namespace = _manifest_field(raw_files[service_path], "Service", "namespace")
         if service_name is not None and namespace is not None:
             workflow = _enforce_nodeport_availability_check(workflow, service_name, namespace)
+        workflow = _remove_post_apply_nodeport_checks(workflow)
         deployment_path = "k8s/deployment.yaml"
         if isinstance(raw_files.get(deployment_path), str):
             deployment_name = _manifest_field(
