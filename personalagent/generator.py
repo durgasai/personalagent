@@ -1214,6 +1214,9 @@ def _enforce_kind_load_cluster(workflow: str) -> str:
 
     lines = workflow.splitlines(keepends=True)
     deploy_index, job_end = bounds
+    name_option = re.compile(
+        r"""--name(?:[ \t]*=[ \t]*|[ \t]+)(?:"[^"]*"|'[^']*'|\$\([^()\r\n]*\)|[^\s\\]+)"""
+    )
     for index in range(deploy_index + 1, job_end):
         if not re.search(r"\bkind\s+load\s+docker-image\b", lines[index]):
             continue
@@ -1225,7 +1228,13 @@ def _enforce_kind_load_cluster(workflow: str) -> str:
             ),
             job_end,
         )
-        if re.search(r"--name(?:[ \t]*=|[ \t]+)", "".join(lines[index:step_end])):
+        step = "".join(lines[index:step_end])
+        name_match = name_option.search(step)
+        if name_match is not None:
+            if name_match.group(0) == '--name "$cluster"':
+                continue
+            normalized_step = name_option.sub('--name "$cluster"', step, count=1)
+            lines[index:step_end] = normalized_step.splitlines(keepends=True)
             continue
         line = lines[index]
         newline = "\n" if line.endswith("\n") else ""
