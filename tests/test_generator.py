@@ -4,7 +4,14 @@ import ssl
 import unittest
 from unittest.mock import patch
 
-from personalagent.generator import AgentError, generate_project, validate_files
+from personalagent.generator import (
+    AgentError,
+    _enforce_nodeport_summary,
+    _has_nodeport_summary,
+    _job_block,
+    generate_project,
+    validate_files,
+)
 
 
 def valid_files():
@@ -98,6 +105,18 @@ class ValidateFilesTests(unittest.TestCase):
         ].replace("GITHUB_STEP_SUMMARY", "GITHUB_OUTPUT")
         with self.assertRaisesRegex(AgentError, "local NodePort URL"):
             validate_files(files)
+
+    def test_nodeport_summary_is_added_when_rollout_step_indentation_is_unusual(self):
+        workflow = valid_files()[".github/workflows/deploy.yml"].replace(
+            "      - run: kubectl rollout status deployment/sample --namespace sample\n",
+            "        - run: kubectl rollout status deployment/sample --namespace sample\n",
+        )
+
+        normalized = _enforce_nodeport_summary(workflow)
+        deploy_job = _job_block(normalized, "deploy")
+
+        self.assertIsNotNone(deploy_job)
+        self.assertTrue(_has_nodeport_summary(deploy_job))
 
     def test_requires_nodeport_availability_check_before_service_apply(self):
         files = valid_files()

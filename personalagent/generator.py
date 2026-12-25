@@ -1121,6 +1121,7 @@ def _enforce_nodeport_summary(workflow: str) -> str:
     if bounds is None:
         return workflow
     deploy_index, job_end = bounds
+    summary_step_end = job_end
     rollout_line = next(
         (
             index
@@ -1129,26 +1130,24 @@ def _enforce_nodeport_summary(workflow: str) -> str:
         ),
         None,
     )
-    if rollout_line is None:
-        return workflow
-    rollout_step = next(
-        (
-            index
-            for index in range(rollout_line, deploy_index, -1)
-            if lines[index].startswith("      - ")
-        ),
-        None,
-    )
-    if rollout_step is None:
-        return workflow
-    summary_step_end = next(
-        (
-            index
-            for index in range(rollout_step + 1, job_end)
-            if lines[index].startswith("      - ")
-        ),
-        job_end,
-    )
+    if rollout_line is not None:
+        rollout_step = next(
+            (
+                index
+                for index in range(rollout_line, deploy_index, -1)
+                if lines[index].startswith("      - ")
+            ),
+            None,
+        )
+        if rollout_step is not None:
+            summary_step_end = next(
+                (
+                    index
+                    for index in range(rollout_step + 1, job_end)
+                    if lines[index].startswith("      - ")
+                ),
+                job_end,
+            )
     summary_step = """\
       - name: Summarize local NodePort URL
         run: |
@@ -1168,6 +1167,8 @@ def _enforce_nodeport_summary(workflow: str) -> str:
           fi
           printf 'http://localhost:%s\\n' "$host_port" >> "$GITHUB_STEP_SUMMARY"
 """
+    if summary_step_end > 0 and not lines[summary_step_end - 1].endswith(("\n", "\r")):
+        lines[summary_step_end - 1] += "\n"
     lines.insert(summary_step_end, summary_step)
     return "".join(lines)
 
